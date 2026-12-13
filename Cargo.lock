@@ -6,10 +6,9 @@ version = 4
 name = "ai-explorer-cli"
 version = "0.1.0"
 dependencies = [
+ "ai-runtime",
  "anyhow",
  "engine-layout",
- "engine-net",
- "engine-parser",
  "semantic-dom",
  "serde_json",
  "tokio",
@@ -19,7 +18,15 @@ dependencies = [
 name = "ai-runtime"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "engine-layout",
+ "engine-net",
+ "engine-parser",
  "semantic-dom",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
 ]
 
 [[package]]

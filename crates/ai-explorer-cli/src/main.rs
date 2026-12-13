@@ -1,8 +1,12 @@
+use ai_runtime::{
+    ActionOutcome, AgentAction, AgentObservation, AgentSession, DefaultPageLoader, RuntimeConfig,
+    tool_definitions_for_policy,
+};
 use anyhow::{Result, anyhow, bail};
-use engine_layout::{LayoutTree, Viewport, compute_layout};
-use engine_net::fetch_page;
-use engine_parser::parse_html_to_semantic;
-use semantic_dom::{ActionCapabilities, AgentSecurityPolicy, SafeAgentNode, TrustLevel};
+use engine_layout::Viewport;
+use semantic_dom::{ActionCapabilities, AgentSecurityPolicy, SemanticNodeId, TrustLevel};
+use serde_json::json;
+use std::io::{self, BufRead, Write};
 use std::{env, fs};
 
 const DEFAULT_TARGET: &str = "https://example.com";
@@ -14,6 +18,37 @@ struct CliConfig {
     viewport: Viewport,
     viewport_only: bool,
     show_layout: bool,
+    allow_type: bool,
+    allow_submit: bool,
+    allow_sensitive: bool,
+    same_origin_only: bool,
+    print_tools: bool,
+    actions_file: Option<String>,
+    repl: bool,
+}
+
+impl CliConfig {
+    fn runtime_config(&self) -> RuntimeConfig {
+        let mut permitted_actions = ActionCapabilities::READ | ActionCapabilities::CLICK;
+        if self.allow_type {
+            permitted_actions |= ActionCapabilities::TYPE_TEXT;
+        }
+        if self.allow_submit {
+            permitted_actions |= ActionCapabilities::SUBMIT;
+        }
+
+        RuntimeConfig {
+            policy: AgentSecurityPolicy {
+                min_trust_level: TrustLevel::WebContent,
+                permitted_actions,
+                allow_sensitive_fields: self.allow_sensitive,
+                require_in_viewport: self.viewport_only,
+            },
+            same_origin_only: self.same_origin_only,
+            allowed_origins: None,
+            max_actions: None,
+        }
+    }
 }
 
 fn parse_viewport(raw: &str) -> Result<Viewport> {
@@ -42,6 +77,13 @@ where
     let mut viewport = Viewport::default();
     let mut viewport_only = false;
     let mut show_layout = false;
+    let mut allow_type = false;
+    let mut allow_submit = false;
+    let mut allow_sensitive = false;
+    let mut same_origin_only = false;
+    let mut print_tools = false;
+    let mut actions_file = None;
+    let mut repl = false;
     let mut target = None;
 
     let mut iter = args.into_iter().map(Into::into);
@@ -50,6 +92,12 @@ where
             "--json" => json_output = true,
             "--viewport-only" => viewport_only = true,
             "--show-layout" => show_layout = true,
+            "--allow-type" => allow_type = true,
+            "--allow-submit" => allow_submit = true,
+            "--allow-sensitive" => allow_sensitive = true,
+            "--same-origin-only" => same_origin_only = true,
+            "--print-tools" => print_tools = true,
+            "--repl" => repl = true,
             "--viewport" => {
                 let raw = iter
                     .next()
@@ -59,6 +107,15 @@ where
             other if other.starts_with("--viewport=") => {
                 let raw = &other["--viewport=".len()..];
                 viewport = parse_viewport(raw)?;
+            }
+            "--actions" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| anyhow!("--actions requires a JSON file path"))?;
+                actions_file = Some(raw);
+            }
+            other if other.starts_with("--actions=") => {
+                actions_file = Some(other["--actions=".len()..].to_string());
             }
             _ if target.is_none() => target = Some(arg),
             _ => {}
@@ -71,53 +128,50 @@ where
         viewport,
         viewport_only,
         show_layout,
+        allow_type,
+        allow_submit,
+        allow_sensitive,
+        same_origin_only,
+        print_tools,
+        actions_file,
+        repl,
     })
 }
 
-fn default_strict_policy(require_in_viewport: bool) -> AgentSecurityPolicy {
-    // Política estricta: solo lectura/clic, bloquea iframes externos, texto oculto y campos password
-    AgentSecurityPolicy {
-        min_trust_level: TrustLevel::WebContent,
-        permitted_actions: ActionCapabilities::READ | ActionCapabilities::CLICK,
-        allow_sensitive_fields: false,
-        require_in_viewport,
-    }
-}
-
-fn format_output(
-    origin: &str,
-    total_nodes: usize,
-    safe_nodes: &[SafeAgentNode],
-    layout_tree: &LayoutTree,
+fn format_observation(
+    observation: &AgentObservation,
     json_output: bool,
     show_layout: bool,
 ) -> Result<String> {
     if json_output {
-        return Ok(serde_json::to_string_pretty(safe_nodes)?);
+        return Ok(serde_json::to_string_pretty(&observation.nodes)?);
     }
 
-    let mut lines = Vec::with_capacity(safe_nodes.len() + 3);
-    lines.push(format!("Origen: {origin}"));
+    let mut lines = Vec::with_capacity(observation.nodes.len() + 3);
+    lines.push(format!("Origen: {}", observation.origin));
     lines.push(format!(
-        "Nodos totales en grafo: {total_nodes} | Nodos seguros expuestos al LLM: {} | Viewport: {}x{}\n",
-        safe_nodes.len(),
-        layout_tree.viewport.width,
-        layout_tree.viewport.height,
+        "Nodos totales en grafo: {} | Nodos seguros expuestos al LLM: {} | Viewport: {}x{} (scroll {}, {})\n",
+        observation.total_nodes,
+        observation.nodes.len(),
+        observation.viewport.width,
+        observation.viewport.height,
+        observation.viewport.scroll_x,
+        observation.viewport.scroll_y,
     ));
 
-    for node in safe_nodes {
+    for node in &observation.nodes {
         let mut line = format!(
             "[{:?}] {} -> {:?} (acciones: {:?})",
             node.id, node.role, node.text, node.actions
         );
-        if show_layout && let Some(computed) = layout_tree.get(node.id) {
+        if show_layout && let Some(bounds) = observation.bounds.get(&node.id) {
             line.push_str(&format!(
                 " | box=({:.0}, {:.0}, {:.0}x{:.0}) in_viewport={}",
-                computed.rect.x,
-                computed.rect.y,
-                computed.rect.width,
-                computed.rect.height,
-                computed.in_viewport,
+                bounds.rect.x,
+                bounds.rect.y,
+                bounds.rect.width,
+                bounds.rect.height,
+                bounds.in_viewport,
             ));
         }
         lines.push(line);
@@ -126,31 +180,230 @@ fn format_output(
     Ok(lines.join("\n"))
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum ReplCommand {
+    Observe,
+    Action(AgentAction),
+    Tools,
+    Audit,
+    Help,
+    Quit,
+}
+
+fn parse_repl_command(line: &str) -> Result<Option<ReplCommand>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+
+    let mut parts = trimmed.splitn(3, char::is_whitespace);
+    let cmd = parts.next().unwrap_or("").to_ascii_lowercase();
+    let arg1 = parts.next().map(str::trim).filter(|s| !s.is_empty());
+    let arg2 = parts.next().map(str::trim).filter(|s| !s.is_empty());
+
+    match cmd.as_str() {
+        "observe" | "obs" => Ok(Some(ReplCommand::Observe)),
+        "tools" => Ok(Some(ReplCommand::Tools)),
+        "audit" => Ok(Some(ReplCommand::Audit)),
+        "help" | "?" => Ok(Some(ReplCommand::Help)),
+        "quit" | "exit" => Ok(Some(ReplCommand::Quit)),
+        "back" => Ok(Some(ReplCommand::Action(AgentAction::Back))),
+        "click" => {
+            let id = parse_usize_arg(arg1, "click <node_id>")?;
+            Ok(Some(ReplCommand::Action(AgentAction::Click {
+                node_id: SemanticNodeId(id),
+            })))
+        }
+        "submit" => {
+            let id = parse_usize_arg(arg1, "submit <form_id>")?;
+            Ok(Some(ReplCommand::Action(AgentAction::Submit {
+                form_id: SemanticNodeId(id),
+            })))
+        }
+        "type" => {
+            let id = parse_usize_arg(arg1, "type <node_id> <text>")?;
+            let text = arg2
+                .ok_or_else(|| anyhow!("usage: type <node_id> <text>"))?
+                .to_string();
+            Ok(Some(ReplCommand::Action(AgentAction::TypeText {
+                node_id: SemanticNodeId(id),
+                text,
+            })))
+        }
+        "scroll" => {
+            let dx: f32 = arg1
+                .ok_or_else(|| anyhow!("usage: scroll <delta_x> <delta_y>"))?
+                .parse()
+                .map_err(|_| anyhow!("invalid delta_x in scroll command"))?;
+            let dy: f32 = arg2
+                .ok_or_else(|| anyhow!("usage: scroll <delta_x> <delta_y>"))?
+                .parse()
+                .map_err(|_| anyhow!("invalid delta_y in scroll command"))?;
+            Ok(Some(ReplCommand::Action(AgentAction::Scroll {
+                delta_x: dx,
+                delta_y: dy,
+            })))
+        }
+        "navigate" | "nav" => {
+            let target = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("usage: navigate <url_or_fixture>"))?
+                .to_string();
+            Ok(Some(ReplCommand::Action(AgentAction::Navigate { target })))
+        }
+        _ => bail!("unknown command '{cmd}'. Type 'help' for available commands."),
+    }
+}
+
+fn parse_usize_arg(arg: Option<&str>, usage: &str) -> Result<usize> {
+    let raw = arg.ok_or_else(|| anyhow!("usage: {usage}"))?;
+    raw.parse::<usize>()
+        .map_err(|_| anyhow!("invalid node id '{raw}' (usage: {usage})"))
+}
+
+async fn run_actions_script(
+    session: &mut AgentSession,
+    actions: Vec<AgentAction>,
+    loader: &DefaultPageLoader,
+    json_output: bool,
+    show_layout: bool,
+) -> Result<String> {
+    let mut outcomes: Vec<ActionOutcome> = Vec::with_capacity(actions.len());
+    for action in actions {
+        let outcome = session.execute(action, loader).await?;
+        outcomes.push(outcome);
+    }
+
+    let final_obs = session.observe();
+    if json_output {
+        let report = json!({
+            "outcomes": outcomes,
+            "observation": final_obs,
+            "audit_log": session.audit_log(),
+        });
+        return Ok(serde_json::to_string_pretty(&report)?);
+    }
+
+    let mut out = Vec::new();
+    for outcome in &outcomes {
+        out.push(format!(
+            "[step {}] {:?} -> {:?}",
+            outcome.step, outcome.decision, outcome.effect
+        ));
+    }
+    out.push(String::new());
+    out.push(format_observation(&final_obs, false, show_layout)?);
+    Ok(out.join("\n"))
+}
+
+async fn run_repl(
+    session: &mut AgentSession,
+    loader: &DefaultPageLoader,
+    show_layout: bool,
+    json_output: bool,
+) -> Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    writeln!(
+        stdout,
+        "AI-Explorer REPL ready on {} (type 'help' for commands)",
+        session.url()
+    )?;
+
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        let command = match parse_repl_command(&line) {
+            Ok(Some(cmd)) => cmd,
+            Ok(None) => continue,
+            Err(err) => {
+                writeln!(stdout, "Error: {err}")?;
+                continue;
+            }
+        };
+
+        match command {
+            ReplCommand::Quit => break,
+            ReplCommand::Help => {
+                writeln!(
+                    stdout,
+                    "Commands: observe | click <id> | type <id> <text> | submit <id> | scroll <dx> <dy> | navigate <target> | back | tools | audit | quit"
+                )?;
+            }
+            ReplCommand::Observe => {
+                let obs = session.observe();
+                writeln!(
+                    stdout,
+                    "{}",
+                    format_observation(&obs, json_output, show_layout)?
+                )?;
+            }
+            ReplCommand::Tools => {
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(&session.tool_definitions())?
+                )?;
+            }
+            ReplCommand::Audit => {
+                writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::to_string_pretty(session.audit_log())?
+                )?;
+            }
+            ReplCommand::Action(action) => match session.execute(action, loader).await {
+                Ok(outcome) => {
+                    writeln!(stdout, "{}", serde_json::to_string(&outcome)?)?;
+                }
+                Err(err) => {
+                    writeln!(stdout, "Execution error: {err}")?;
+                }
+            },
+        }
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = parse_cli_args(env::args().skip(1))?;
+    let runtime_config = config.runtime_config();
 
-    let (origin, html) =
-        if config.target.starts_with("http://") || config.target.starts_with("https://") {
-            let page = fetch_page(&config.target).await?;
-            (page.origin, page.html)
-        } else {
-            let content = fs::read_to_string(&config.target)?;
-            ("file://local-fixture".to_string(), content)
-        };
+    if config.print_tools {
+        let tools = tool_definitions_for_policy(&runtime_config.policy);
+        println!("{}", serde_json::to_string_pretty(&tools)?);
+        return Ok(());
+    }
 
-    let mut graph = parse_html_to_semantic(&html, &origin)?;
-    let layout_tree = compute_layout(&mut graph, config.viewport)?;
-    let safe_nodes = graph.project_for_agent(&default_strict_policy(config.viewport_only));
-    let output = format_output(
-        &origin,
-        graph.nodes.len(),
-        &safe_nodes,
-        &layout_tree,
-        config.json_output,
-        config.show_layout,
-    )?;
+    let loader = DefaultPageLoader;
+    let mut session =
+        AgentSession::open(&config.target, &loader, config.viewport, runtime_config).await?;
 
+    if let Some(actions_path) = &config.actions_file {
+        let raw = fs::read_to_string(actions_path)
+            .map_err(|err| anyhow!("failed to read actions file '{actions_path}': {err}"))?;
+        let actions: Vec<AgentAction> = serde_json::from_str(&raw)?;
+        let report = run_actions_script(
+            &mut session,
+            actions,
+            &loader,
+            config.json_output,
+            config.show_layout,
+        )
+        .await?;
+        println!("{report}");
+        return Ok(());
+    }
+
+    if config.repl {
+        return run_repl(&mut session, &loader, config.show_layout, config.json_output).await;
+    }
+
+    let observation = session.observe();
+    let output = format_observation(&observation, config.json_output, config.show_layout)?;
     println!("{output}");
 
     Ok(())
@@ -159,98 +412,172 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ai_runtime::AuditDecision;
+    use semantic_dom::SafeAgentNode;
     use std::path::PathBuf;
 
-    #[test]
-    fn parse_cli_args_handles_defaults_and_flags() {
-        assert_eq!(
-            parse_cli_args(Vec::<String>::new()).expect("defaults"),
-            CliConfig {
-                target: DEFAULT_TARGET.to_string(),
-                json_output: false,
-                viewport: Viewport::default(),
-                viewport_only: false,
-                show_layout: false,
-            }
-        );
-
-        assert_eq!(
-            parse_cli_args([
-                "--json",
-                "--viewport",
-                "800x600",
-                "--viewport-only",
-                "--show-layout",
-                "tests/fixtures/layout_attacks.html",
-            ])
-            .expect("all flags"),
-            CliConfig {
-                target: "tests/fixtures/layout_attacks.html".to_string(),
-                json_output: true,
-                viewport: Viewport::new(800.0, 600.0),
-                viewport_only: true,
-                show_layout: true,
-            }
-        );
-
-        assert_eq!(
-            parse_cli_args(["tests/fixtures/basic_article.html", "--viewport=1024x768"])
-                .expect("equals viewport syntax"),
-            CliConfig {
-                target: "tests/fixtures/basic_article.html".to_string(),
-                json_output: false,
-                viewport: Viewport::new(1024.0, 768.0),
-                viewport_only: false,
-                show_layout: false,
-            }
-        );
-
-        assert!(parse_cli_args(["--viewport", "invalid"]).is_err());
-        assert!(parse_cli_args(["--viewport", "0x720"]).is_err());
+    fn fixture_path(name: &str) -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures")
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
     }
 
     #[test]
-    fn format_output_renders_text_layout_and_json_for_fixtures() {
-        let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/layout_attacks.html");
-        let html = fs::read_to_string(fixture_path).expect("fixture readable");
-        let mut graph =
-            parse_html_to_semantic(&html, "file://local-fixture").expect("fixture parses cleanly");
-        let layout_tree = compute_layout(&mut graph, Viewport::new(1280.0, 720.0)).expect("layout");
+    fn parse_cli_args_handles_runtime_and_layout_flags() {
+        let cfg = parse_cli_args([
+            "--json",
+            "--viewport",
+            "800x600",
+            "--viewport-only",
+            "--show-layout",
+            "--allow-type",
+            "--allow-submit",
+            "--allow-sensitive",
+            "--same-origin-only",
+            "--actions",
+            "script.json",
+            "tests/fixtures/interactive_form.html",
+        ])
+        .expect("parse flags");
 
-        let full_safe = graph.project_for_agent(&default_strict_policy(false));
-        let text = format_output(
-            "file://local-fixture",
-            graph.nodes.len(),
-            &full_safe,
-            &layout_tree,
-            false,
-            true,
+        assert_eq!(cfg.target, "tests/fixtures/interactive_form.html");
+        assert!(cfg.json_output);
+        assert_eq!(cfg.viewport, Viewport::new(800.0, 600.0));
+        assert!(cfg.viewport_only);
+        assert!(cfg.show_layout);
+        assert!(cfg.allow_type);
+        assert!(cfg.allow_submit);
+        assert!(cfg.allow_sensitive);
+        assert!(cfg.same_origin_only);
+        assert_eq!(cfg.actions_file.as_deref(), Some("script.json"));
+
+        let runtime_cfg = cfg.runtime_config();
+        assert!(
+            runtime_cfg
+                .policy
+                .permitted_actions
+                .contains(ActionCapabilities::TYPE_TEXT | ActionCapabilities::SUBMIT)
+        );
+        assert!(runtime_cfg.policy.allow_sensitive_fields);
+        assert!(runtime_cfg.same_origin_only);
+
+        assert!(parse_cli_args(["--viewport", "bad"]).is_err());
+        assert!(parse_cli_args(["--actions"]).is_err());
+    }
+
+    #[test]
+    fn parse_repl_command_supports_all_interactive_commands() {
+        assert_eq!(
+            parse_repl_command("observe").unwrap(),
+            Some(ReplCommand::Observe)
+        );
+        assert_eq!(
+            parse_repl_command("click 12").unwrap(),
+            Some(ReplCommand::Action(AgentAction::Click {
+                node_id: SemanticNodeId(12),
+            }))
+        );
+        assert_eq!(
+            parse_repl_command("type 5 hello world").unwrap(),
+            Some(ReplCommand::Action(AgentAction::TypeText {
+                node_id: SemanticNodeId(5),
+                text: "hello world".to_string(),
+            }))
+        );
+        assert_eq!(
+            parse_repl_command("submit 4").unwrap(),
+            Some(ReplCommand::Action(AgentAction::Submit {
+                form_id: SemanticNodeId(4),
+            }))
+        );
+        assert_eq!(
+            parse_repl_command("scroll 0 600").unwrap(),
+            Some(ReplCommand::Action(AgentAction::Scroll {
+                delta_x: 0.0,
+                delta_y: 600.0,
+            }))
+        );
+        assert_eq!(
+            parse_repl_command("navigate tests/fixtures/basic_article.html").unwrap(),
+            Some(ReplCommand::Action(AgentAction::Navigate {
+                target: "tests/fixtures/basic_article.html".to_string(),
+            }))
+        );
+        assert_eq!(
+            parse_repl_command("back").unwrap(),
+            Some(ReplCommand::Action(AgentAction::Back))
+        );
+        assert_eq!(parse_repl_command("audit").unwrap(), Some(ReplCommand::Audit));
+        assert_eq!(parse_repl_command("quit").unwrap(), Some(ReplCommand::Quit));
+        assert!(parse_repl_command("invalid_cmd").is_err());
+    }
+
+    #[tokio::test]
+    async fn session_backed_cli_executes_scripted_actions_on_interactive_fixture() {
+        let loader = DefaultPageLoader;
+        let path = fixture_path("interactive_form.html");
+        let cfg = parse_cli_args([
+            "--allow-type",
+            "--allow-submit",
+            "--viewport-only",
+            &path,
+        ])
+        .expect("args");
+
+        let mut session = AgentSession::open(
+            &cfg.target,
+            &loader,
+            cfg.viewport,
+            cfg.runtime_config(),
         )
-        .expect("text format");
+        .await
+        .expect("open session");
 
-        assert!(text.contains("Layout Security Demo"));
-        assert!(text.contains("Below-the-fold footer content."));
-        assert!(text.contains("box=("));
-        assert!(!text.contains("OVERLAY_OCCLUDED_INJECTION"));
-        assert!(!text.contains("OFFSCREEN_LEFT_INJECTION"));
-        assert!(!text.contains("ZERO_SIZE_CLIPPED_INJECTION"));
+        let obs_before = session.observe();
+        let query_input = obs_before
+            .nodes
+            .iter()
+            .find(|n| n.text.as_deref() == Some("Search Query"))
+            .expect("search query input")
+            .id;
+        let form_id = obs_before
+            .nodes
+            .iter()
+            .find(|n| matches!(n.role, semantic_dom::SemanticRole::Form))
+            .expect("form")
+            .id;
 
-        let viewport_safe = graph.project_for_agent(&default_strict_policy(true));
-        let json = format_output(
-            "file://local-fixture",
-            graph.nodes.len(),
-            &viewport_safe,
-            &layout_tree,
-            true,
-            false,
-        )
-        .expect("json format");
-        let parsed: Vec<SafeAgentNode> =
-            serde_json::from_str(&json).expect("valid SafeAgentNode JSON");
-        assert_eq!(parsed.len(), viewport_safe.len());
-        assert!(json.contains("Visible above-the-fold content."));
-        assert!(!json.contains("Below-the-fold footer content."));
+        let actions = vec![
+            AgentAction::TypeText {
+                node_id: query_input,
+                text: "rust semantic dom".to_string(),
+            },
+            AgentAction::Submit { form_id },
+            AgentAction::Scroll {
+                delta_x: 0.0,
+                delta_y: 800.0,
+            },
+        ];
+
+        let json_report = run_actions_script(&mut session, actions, &loader, true, false)
+            .await
+            .expect("run script");
+
+        assert!(json_report.contains("rust semantic dom"));
+        assert!(json_report.contains("Below Fold Confirm"));
+        assert!(!json_report.contains("Hidden Trap Button"));
+        assert_eq!(session.audit_log().len(), 3);
+        assert!(
+            session
+                .audit_log()
+                .iter()
+                .all(|e| e.decision == AuditDecision::Allowed)
+        );
+
+        let obs_json = format_observation(&session.observe(), true, false).expect("obs json");
+        let nodes: Vec<SafeAgentNode> = serde_json::from_str(&obs_json).expect("valid nodes");
+        assert!(!nodes.is_empty());
     }
 }
-

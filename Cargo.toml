@@ -21,6 +21,7 @@ semantic-dom = { path = "crates/semantic-dom" }
 engine-net = { path = "crates/engine-net" }
 engine-parser = { path = "crates/engine-parser" }
 engine-layout = { path = "crates/engine-layout" }
+ai-runtime = { path = "crates/ai-runtime" }
 
 # Dependencias externas clave
 bitflags = { version = "2", features = ["serde"] }
