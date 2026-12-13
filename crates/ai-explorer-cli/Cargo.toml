@@ -1,0 +1,13 @@
+[package]
+name = "ai-explorer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+semantic-dom.workspace = true
+engine-net.workspace = true
+engine-parser.workspace = true

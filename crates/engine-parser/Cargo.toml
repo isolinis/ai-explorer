@@ -1,0 +1,15 @@
+[package]
+name = "engine-parser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+html5ever.workspace = true
+markup5ever_rcdom.workspace = true
+semantic-dom.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

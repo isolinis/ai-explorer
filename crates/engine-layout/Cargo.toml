@@ -1,0 +1,9 @@
+[package]
+name = "engine-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+semantic-dom.workspace = true
+

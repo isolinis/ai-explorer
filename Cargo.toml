@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/semantic-dom",
+    "crates/engine-net",
+    "crates/engine-parser",
+    "crates/engine-layout",
+    "crates/engine-render",
+    "crates/ai-runtime",
+    "crates/ai-explorer-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Crates internos
+semantic-dom = { path = "crates/semantic-dom" }
+engine-net = { path = "crates/engine-net" }
+engine-parser = { path = "crates/engine-parser" }
+engine-layout = { path = "crates/engine-layout" }
+
+# Dependencias externas clave
+bitflags = { version = "2", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+reqwest = "0.12"
+url = "2"
+html5ever = "0.27"
+markup5ever_rcdom = "0.3"
+# taffy = "0.7" # Deferred until engine-layout implementation begins
+anyhow = "1"
+

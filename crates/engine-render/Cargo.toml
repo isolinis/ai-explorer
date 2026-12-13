@@ -1,0 +1,10 @@
+[package]
+name = "engine-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+engine-layout.workspace = true
+semantic-dom.workspace = true
+
