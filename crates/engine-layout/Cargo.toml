@@ -5,5 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 semantic-dom.workspace = true
+serde.workspace = true
+taffy.workspace = true
+
+[dev-dependencies]
+engine-parser.workspace = true
+serde_json.workspace = true
 

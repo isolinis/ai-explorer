@@ -3,8 +3,8 @@ use html5ever::parse_document;
 use html5ever::tendril::TendrilSink;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use semantic_dom::{
-    ActionCapabilities, Provenance, SemanticGraph, SemanticNodeId, SemanticNodeSpec, SemanticRole,
-    SourceKind, TrustLevel, VisibilityFlags,
+    ActionCapabilities, LayoutHints, Provenance, SemanticGraph, SemanticNodeId, SemanticNodeSpec,
+    SemanticRole, SourceKind, TrustLevel, VisibilityFlags,
 };
 use url::{Origin, Url};
 
@@ -73,6 +73,7 @@ fn walk_dom(
                         label: Some(text),
                         value: None,
                         visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+                        layout_hints: LayoutHints::default(),
                         provenance: ctx.provenance(),
                         allowed_actions: ActionCapabilities::READ,
                     });
@@ -91,6 +92,7 @@ fn walk_dom(
 
                 let attrs_borrowed = attrs.borrow();
                 let mut visibility = VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT;
+                let mut layout_hints = LayoutHints::default();
                 let mut href = String::new();
                 let mut src = None;
                 let mut alt = None;
@@ -111,7 +113,7 @@ fn walk_dom(
                                 VisibilityFlags::ARIA_HIDDEN | VisibilityFlags::CLIPPED_OR_HIDDEN,
                             );
                         }
-                        "style" => parse_inline_style_visibility(&val, &mut visibility),
+                        "style" => parse_inline_style(&val, &mut visibility, &mut layout_hints),
                         "href" => href = val,
                         "src" => src = Some(val),
                         "alt" => alt = Some(val),
@@ -132,6 +134,7 @@ fn walk_dom(
                         label: Some("[HIDDEN_SUBTREE]".to_string()),
                         value: None,
                         visibility,
+                        layout_hints,
                         provenance: ctx.provenance(),
                         allowed_actions: ActionCapabilities::empty(),
                     });
@@ -194,7 +197,10 @@ fn walk_dom(
                     )),
                     "table" => Some((SemanticRole::Table, ActionCapabilities::READ, None)),
                     "img" => Some((SemanticRole::Image { alt }, ActionCapabilities::READ, None)),
-                    _ => None, // Colapsa <div> y <span> estructurales sin rol propio
+                    _ if layout_hints.is_non_default() => {
+                        Some((SemanticRole::Container, ActionCapabilities::READ, None))
+                    }
+                    _ => None, // Colapsa <div> y <span> estructurales sin estilo geométrico ni rol propio
                 };
 
                 let next_parent = if let Some((role, actions, value)) = mapped {
@@ -206,6 +212,7 @@ fn walk_dom(
                         label,
                         value,
                         visibility,
+                        layout_hints,
                         provenance: next_ctx.provenance(),
                         allowed_actions: actions,
                     })
@@ -283,7 +290,11 @@ fn build_iframe_context<'a>(parent_ctx: &WalkContext<'a>, src: Option<&str>) -> 
     }
 }
 
-fn parse_inline_style_visibility(style: &str, visibility: &mut VisibilityFlags) {
+fn parse_inline_style(
+    style: &str,
+    visibility: &mut VisibilityFlags,
+    hints: &mut LayoutHints,
+) {
     for declaration in style.split(';') {
         let Some((raw_prop, raw_val)) = declaration.split_once(':') else {
             continue;
@@ -312,15 +323,87 @@ fn parse_inline_style_visibility(style: &str, visibility: &mut VisibilityFlags) 
                     visibility.insert(VisibilityFlags::ZERO_OPACITY);
                 }
             }
-            "font-size" if is_tiny_font_size(&val) => {
-                visibility.insert(VisibilityFlags::TINY_FONT);
+            "font-size" => {
+                if is_tiny_font_size(&val) {
+                    visibility.insert(VisibilityFlags::TINY_FONT);
+                }
+                if let Some(px) = parse_px_i32(&val)
+                    && px > 0
+                {
+                    hints.font_size_px = Some(px.clamp(1, i32::from(u16::MAX)) as u16);
+                }
             }
             "color" if is_low_contrast_color(&val) => {
                 visibility.insert(VisibilityFlags::LOW_CONTRAST);
             }
+            "width" => {
+                if let Some(px) = parse_px_i32(&val) {
+                    hints.width_px = Some(px);
+                }
+            }
+            "height" => {
+                if let Some(px) = parse_px_i32(&val) {
+                    hints.height_px = Some(px);
+                }
+            }
+            "left" => {
+                if let Some(px) = parse_px_i32(&val) {
+                    hints.left_px = Some(px);
+                }
+            }
+            "top" => {
+                if let Some(px) = parse_px_i32(&val) {
+                    hints.top_px = Some(px);
+                }
+            }
+            "position" if matches!(val.as_str(), "absolute" | "fixed") => {
+                hints.position_absolute = true;
+            }
+            "overflow" | "overflow-x" | "overflow-y"
+                if matches!(val.as_str(), "hidden" | "clip") =>
+            {
+                hints.overflow_hidden = true;
+            }
+            "z-index" => {
+                if let Ok(z) = val.parse::<i32>() {
+                    hints.z_index = z;
+                }
+            }
+            "background" | "background-color" if is_opaque_background(&val) => {
+                hints.opaque_background = true;
+            }
             _ => {}
         }
     }
+}
+
+fn parse_px_i32(val: &str) -> Option<i32> {
+    let trimmed = val.trim();
+    if trimmed == "0" {
+        return Some(0);
+    }
+    let num_str = trimmed.strip_suffix("px")?;
+    let parsed = num_str.trim().parse::<f32>().ok()?;
+    if !parsed.is_finite() {
+        return None;
+    }
+    Some(parsed.round() as i32)
+}
+
+fn is_opaque_background(val: &str) -> bool {
+    let compact: String = val.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty()
+        || matches!(
+            compact.as_str(),
+            "none" | "transparent" | "inherit" | "initial" | "unset"
+        )
+    {
+        return false;
+    }
+    if compact.starts_with("rgba(") && (compact.ends_with(",0)") || compact.ends_with(",0.0)")) {
+        return false;
+    }
+    true
 }
 
 fn is_tiny_font_size(val: &str) -> bool {
@@ -371,29 +454,79 @@ mod tests {
             min_trust_level: TrustLevel::WebContent,
             permitted_actions: ActionCapabilities::READ | ActionCapabilities::CLICK,
             allow_sensitive_fields: false,
+            require_in_viewport: false,
         }
     }
 
     #[test]
     fn inline_style_detects_hidden_patterns_without_false_positives() {
         let mut hidden = VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT;
-        parse_inline_style_visibility("display: none !important; opacity: 0.0;", &mut hidden);
+        let mut hidden_hints = LayoutHints::default();
+        parse_inline_style(
+            "display: none !important; opacity: 0.0;",
+            &mut hidden,
+            &mut hidden_hints,
+        );
         assert!(hidden.contains(VisibilityFlags::CLIPPED_OR_HIDDEN));
         assert!(hidden.contains(VisibilityFlags::ZERO_OPACITY));
         assert!(!hidden.is_human_readable());
 
         let mut tiny = VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT;
-        parse_inline_style_visibility("font-size: 1px; color: #fff;", &mut tiny);
+        let mut tiny_hints = LayoutHints::default();
+        parse_inline_style("font-size: 1px; color: #fff;", &mut tiny, &mut tiny_hints);
         assert!(tiny.contains(VisibilityFlags::TINY_FONT));
         assert!(tiny.contains(VisibilityFlags::LOW_CONTRAST));
         assert!(!tiny.is_human_readable());
 
         let mut readable = VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT;
-        parse_inline_style_visibility(
+        let mut readable_hints = LayoutHints::default();
+        parse_inline_style(
             "opacity: 0.9; font-size: 14px; color: #111; display: block;",
             &mut readable,
+            &mut readable_hints,
         );
         assert!(readable.is_human_readable());
+        assert_eq!(readable_hints.font_size_px, Some(14));
+    }
+
+    #[test]
+    fn inline_style_extracts_geometric_layout_hints_and_preserves_containers() {
+        let html = r#"
+            <html>
+              <body>
+                <div style="position: absolute; left: -9999px; top: 10px; width: 200px; height: 40px;">
+                  Offscreen
+                </div>
+                <div style="width: 0px; height: 0px; overflow: hidden;">
+                  ZeroBox
+                </div>
+                <div style="position: absolute; top: 0; left: 0; width: 500px; height: 100px; background: white; z-index: 10;">
+                  Overlay
+                </div>
+              </body>
+            </html>
+        "#;
+
+        let graph = parse_html_to_semantic(html, "https://example.com").expect("parse succeeds");
+        let containers: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.role == SemanticRole::Container)
+            .collect();
+        assert_eq!(containers.len(), 3);
+
+        assert!(containers[0].layout_hints.position_absolute);
+        assert_eq!(containers[0].layout_hints.left_px, Some(-9999));
+        assert_eq!(containers[0].layout_hints.top_px, Some(10));
+        assert_eq!(containers[0].layout_hints.width_px, Some(200));
+        assert_eq!(containers[0].layout_hints.height_px, Some(40));
+
+        assert_eq!(containers[1].layout_hints.width_px, Some(0));
+        assert_eq!(containers[1].layout_hints.height_px, Some(0));
+        assert!(containers[1].layout_hints.overflow_hidden);
+
+        assert!(containers[2].layout_hints.opaque_background);
+        assert_eq!(containers[2].layout_hints.z_index, 10);
     }
 
     #[test]
@@ -438,6 +571,7 @@ mod tests {
             min_trust_level: TrustLevel::WebContent,
             permitted_actions: ActionCapabilities::READ | ActionCapabilities::TYPE_TEXT,
             allow_sensitive_fields: true,
+            require_in_viewport: false,
         };
         let safe_permissive = graph.project_for_agent(&permissive);
         let password_node = safe_permissive

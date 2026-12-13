@@ -16,6 +16,7 @@ fn strict_policy() -> AgentSecurityPolicy {
         min_trust_level: TrustLevel::WebContent,
         permitted_actions: ActionCapabilities::READ | ActionCapabilities::CLICK,
         allow_sensitive_fields: false,
+        require_in_viewport: false,
     }
 }
 
@@ -101,6 +102,7 @@ fn prompt_injection_fixture_blocks_all_adversarial_payloads_and_secrets() {
         min_trust_level: TrustLevel::WebContent,
         permitted_actions: ActionCapabilities::READ | ActionCapabilities::TYPE_TEXT,
         allow_sensitive_fields: true,
+        require_in_viewport: false,
     };
     let safe_permissive = graph.project_for_agent(&permissive);
     let password = safe_permissive

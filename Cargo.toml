@@ -31,6 +31,6 @@ reqwest = "0.12"
 url = "2"
 html5ever = "0.27"
 markup5ever_rcdom = "0.3"
-# taffy = "0.7" # Deferred until engine-layout implementation begins
+taffy = "0.7"
 anyhow = "1"
 
