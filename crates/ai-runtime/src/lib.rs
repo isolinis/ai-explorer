@@ -7,7 +7,7 @@ pub use tools::{ToolDefinition, ToolInvocation, parse_tool_call, tool_definition
 use anyhow::Result;
 use engine_layout::{LayoutRect, LayoutTree, Viewport, compute_layout};
 use engine_net::extract_origin;
-use engine_parser::parse_html_to_semantic;
+use engine_parser::parse_html_to_semantic_with_base;
 use semantic_dom::{
     ActionCapabilities, AgentSecurityPolicy, SafeAgentNode, SemanticGraph, SemanticNodeId,
     SemanticRole, TrustLevel, VisibilityFlags,
@@ -187,9 +187,20 @@ impl AgentSession {
         viewport: Viewport,
         config: RuntimeConfig,
     ) -> Result<Self> {
+        Self::from_html_with_css(url, origin, html, &[], viewport, config)
+    }
+
+    pub fn from_html_with_css(
+        url: impl Into<String>,
+        origin: impl Into<String>,
+        html: &str,
+        stylesheets: &[String],
+        viewport: Viewport,
+        config: RuntimeConfig,
+    ) -> Result<Self> {
         let url = url.into();
         let origin = origin.into();
-        let mut graph = parse_html_to_semantic(html, &origin)?;
+        let mut graph = parse_html_to_semantic_with_base(html, &url, &origin, stylesheets)?;
         let layout_tree = compute_layout(&mut graph, viewport)?;
 
         Ok(Self {
@@ -211,7 +222,14 @@ impl AgentSession {
         config: RuntimeConfig,
     ) -> Result<Self> {
         let page = loader.load(target).await?;
-        Self::from_html(page.url, page.origin, &page.html, viewport, config)
+        Self::from_html_with_css(
+            page.url,
+            page.origin,
+            &page.html,
+            &page.stylesheets,
+            viewport,
+            config,
+        )
     }
 
     pub fn url(&self) -> &str {
@@ -236,6 +254,29 @@ impl AgentSession {
 
     pub fn config(&self) -> &RuntimeConfig {
         &self.config
+    }
+
+    pub fn set_config(&mut self, config: RuntimeConfig) {
+        self.config = config;
+    }
+
+    pub fn resize_viewport(&mut self, width: f32, height: f32) -> Result<()> {
+        let next_w = width.max(100.0);
+        let next_h = height.max(100.0);
+        if (self.viewport.width - next_w).abs() < 1.0 && (self.viewport.height - next_h).abs() < 1.0
+        {
+            return Ok(());
+        }
+        self.viewport.width = next_w;
+        self.viewport.height = next_h;
+        self.layout_tree = compute_layout(&mut self.graph, self.viewport)?;
+        Ok(())
+    }
+
+    pub async fn reload(&mut self, loader: &impl PageLoader) -> Result<()> {
+        let current_url = self.url.clone();
+        let page = loader.load(&current_url).await?;
+        self.install_page(page, false)
     }
 
     pub fn audit_log(&self) -> &[AuditEntry] {
@@ -572,7 +613,12 @@ impl AgentSession {
     }
 
     fn install_page(&mut self, page: LoadedPage, push_history: bool) -> Result<()> {
-        let mut next_graph = parse_html_to_semantic(&page.html, &page.origin)?;
+        let mut next_graph = parse_html_to_semantic_with_base(
+            &page.html,
+            &page.url,
+            &page.origin,
+            &page.stylesheets,
+        )?;
         let next_viewport = Viewport::new(self.viewport.width, self.viewport.height);
         let next_layout = compute_layout(&mut next_graph, next_viewport)?;
 
@@ -677,13 +723,17 @@ impl AgentSession {
 
     fn resolve_target(&self, raw_target: &str) -> String {
         let trimmed = raw_target.trim();
+        let normalized = loader::normalize_target(trimmed);
+        if normalized.starts_with("http://") || normalized.starts_with("https://") {
+            return normalized;
+        }
         if let Ok(base) = Url::parse(&self.url)
             && matches!(base.origin(), Origin::Tuple(_, _, _))
             && let Ok(joined) = base.join(trimmed)
         {
             return joined.to_string();
         }
-        trimmed.to_string()
+        normalized
     }
 
     fn target_origin(&self, resolved_target: &str) -> String {
@@ -759,7 +809,7 @@ impl AgentSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use semantic_dom::{LayoutHints, Provenance, SemanticNodeSpec, SourceKind};
+    use semantic_dom::{LayoutHints, Provenance, SemanticNodeSpec, SourceKind, VisualStyle};
     use serde_json::json;
 
     #[tokio::test]
@@ -800,6 +850,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::CLIPPED_OR_HIDDEN,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: Provenance {
                 origin: "https://example.com".to_string(),
                 source_kind: SourceKind::MainDocument,
@@ -816,6 +867,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: Provenance {
                 origin: "https://example.com".to_string(),
                 source_kind: SourceKind::MainDocument,
@@ -1276,5 +1328,64 @@ mod tests {
             ToolInvocation::Execute(AgentAction::Back)
         );
         assert!(parse_tool_call("unknown_tool", &json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn session_supports_live_config_update_resize_and_reload() {
+        let mut loader = MemoryPageLoader::new();
+        loader.insert(
+            "https://example.com/app",
+            r#"<main><h1>App</h1><input type="text" aria-label="Note" /><div style="height: 600px;"></div><button>Bottom</button></main>"#,
+        );
+
+        let mut session = AgentSession::open(
+            "https://example.com/app",
+            &loader,
+            Viewport::new(1280.0, 900.0),
+            RuntimeConfig::strict_default(),
+        )
+        .await
+        .expect("open");
+
+        let mut next_cfg = session.config().clone();
+        next_cfg.policy.permitted_actions |= ActionCapabilities::TYPE_TEXT;
+        next_cfg.policy.require_in_viewport = true;
+        session.set_config(next_cfg);
+
+        // Redimensionar a un viewport corto saca el botón inferior del viewport.
+        session.resize_viewport(800.0, 300.0).expect("resize");
+        assert_eq!(session.viewport().width, 800.0);
+        assert_eq!(session.viewport().height, 300.0);
+        assert!(
+            !session
+                .observe()
+                .nodes
+                .iter()
+                .any(|n| n.role == SemanticRole::Button)
+        );
+
+        // Escribir y luego recargar restaura el documento original sin duplicar historial.
+        let note_id = session
+            .observe()
+            .nodes
+            .into_iter()
+            .find(|n| n.text.as_deref() == Some("Note"))
+            .expect("note input")
+            .id;
+        let typed = session
+            .execute(
+                AgentAction::TypeText {
+                    node_id: note_id,
+                    text: "draft".to_string(),
+                },
+                &loader,
+            )
+            .await
+            .expect("type");
+        assert_eq!(typed.decision, AuditDecision::Allowed);
+        assert_eq!(session.graph().get(note_id).unwrap().value.as_deref(), Some("draft"));
+
+        session.reload(&loader).await.expect("reload");
+        assert_eq!(session.graph().get(note_id).unwrap().value, None);
     }
 }

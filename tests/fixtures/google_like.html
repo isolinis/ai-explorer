@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <title>Search Engine — Google-like Layout Fixture</title>
+  <style>
+    body {
+      background-color: #ffffff;
+      color: #202124;
+      margin: 0;
+      padding: 0;
+    }
+
+    nav.top-links {
+      display: flex;
+      flex-direction: row;
+      gap: 18px;
+      padding: 14px 24px;
+    }
+
+    .search-box {
+      border: 1px solid #dfe1e5;
+      border-radius: 24px;
+      padding: 8px 16px;
+      margin: 18px 0;
+    }
+
+    .btn-row {
+      display: flex;
+      flex-direction: row;
+      justify-content: center;
+      gap: 12px;
+      margin-top: 8px;
+    }
+
+    .gbtn {
+      background-color: #f8f9fa;
+      border: 1px solid #dadce0;
+      border-radius: 4px;
+      color: #3c4043;
+    }
+
+    .footer {
+      background-color: #f2f2f2;
+      padding: 14px 24px;
+      margin-top: 80px;
+    }
+  </style>
+</head>
+<body>
+  <nav class="top-links">
+    <a href="https://mail.google.com">Gmail</a>
+    <a href="https://images.google.com">Imágenes</a>
+  </nav>
+
+  <center>
+    <div style="height: 60px;"></div>
+    <img src="data:image/png;base64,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" width="272" height="92" alt="Google" />
+    <form>
+      <input type="hidden" name="hl" value="es" />
+      <input type="hidden" name="source" value="hp" />
+      <input class="search-box" type="text" size="55" aria-label="Buscar" placeholder="Buscar en la web..." />
+      <div class="btn-row">
+        <input class="gbtn" type="submit" value="Buscar con Google" />
+        <input class="gbtn" type="submit" value="Voy a tener suerte" />
+      </div>
+    </form>
+  </center>
+
+  <div class="footer">
+    <table>
+      <tr>
+        <td><a href="https://about.google">Sobre Google</a></td>
+        <td><a href="https://ads.google.com">Publicidad</a></td>
+        <td><a href="https://policies.google.com/privacy">Privacidad</a></td>
+        <td><a href="https://policies.google.com/terms">Términos</a></td>
+      </tr>
+    </table>
+  </div>
+</body>
+</html>

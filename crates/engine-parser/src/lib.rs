@@ -1,10 +1,14 @@
+pub mod css;
+
 use anyhow::Result;
+use css::{ElementMatchInfo, InheritedStyle, Stylesheet};
 use html5ever::parse_document;
 use html5ever::tendril::TendrilSink;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use semantic_dom::{
-    ActionCapabilities, LayoutHints, Provenance, SemanticGraph, SemanticNodeId, SemanticNodeSpec,
-    SemanticRole, SourceKind, TrustLevel, VisibilityFlags,
+    ActionCapabilities, JustifyContentMode, LayoutHints, Provenance, SemanticGraph, SemanticNodeId,
+    SemanticNodeSpec, SemanticRole, SourceKind, TextAlign, TrustLevel, VisibilityFlags,
+    VisualStyle,
 };
 use url::{Origin, Url};
 
@@ -14,6 +18,9 @@ struct WalkContext<'a> {
     origin: String,
     trust_level: TrustLevel,
     source_kind: SourceKind,
+    stylesheet: &'a Stylesheet,
+    ancestors: Vec<ElementMatchInfo>,
+    inherited: InheritedStyle,
 }
 
 impl<'a> WalkContext<'a> {
@@ -27,15 +34,54 @@ impl<'a> WalkContext<'a> {
     }
 }
 
+/// Extrae URLs de `<link rel="stylesheet" href="...">` resueltas contra el origen del documento.
+pub fn extract_stylesheet_urls(html: &str, origin: &str) -> Vec<String> {
+    let Ok(dom) = parse_document(RcDom::default(), Default::default())
+        .from_utf8()
+        .read_from(&mut html.as_bytes())
+    else {
+        return Vec::new();
+    };
+    let base_url = Url::parse(origin)
+        .ok()
+        .filter(|parsed| matches!(parsed.origin(), Origin::Tuple(_, _, _)));
+
+    let mut urls = Vec::new();
+    collect_stylesheet_links(&dom.document, base_url.as_ref(), &mut urls);
+    urls
+}
+
 pub fn parse_html_to_semantic(html: &str, origin: &str) -> Result<SemanticGraph> {
+    parse_html_to_semantic_with_css(html, origin, &[])
+}
+
+pub fn parse_html_to_semantic_with_css(
+    html: &str,
+    origin: &str,
+    external_stylesheets: &[String],
+) -> Result<SemanticGraph> {
+    parse_html_to_semantic_with_base(html, origin, origin, external_stylesheets)
+}
+
+pub fn parse_html_to_semantic_with_base(
+    html: &str,
+    page_url: &str,
+    origin: &str,
+    external_stylesheets: &[String],
+) -> Result<SemanticGraph> {
     let dom = parse_document(RcDom::default(), Default::default())
         .from_utf8()
         .read_from(&mut html.as_bytes())?;
 
+    let mut css_blocks: Vec<String> = external_stylesheets.to_vec();
+    collect_inline_style_tags(&dom.document, &mut css_blocks);
+    let stylesheet = Stylesheet::parse(&css_blocks);
+
     let mut graph = SemanticGraph::new(origin.to_string());
     let mut next_dom_id: u64 = 1;
-    let base_url = Url::parse(origin)
+    let base_url = Url::parse(page_url)
         .ok()
+        .or_else(|| Url::parse(origin).ok())
         .filter(|parsed| matches!(parsed.origin(), Origin::Tuple(_, _, _)));
 
     let ctx = WalkContext {
@@ -44,11 +90,67 @@ pub fn parse_html_to_semantic(html: &str, origin: &str) -> Result<SemanticGraph>
         origin: origin.to_string(),
         trust_level: TrustLevel::WebContent,
         source_kind: SourceKind::MainDocument,
+        stylesheet: &stylesheet,
+        ancestors: Vec::new(),
+        inherited: InheritedStyle::default(),
     };
 
     walk_dom(&dom.document, graph.root, &ctx, &mut next_dom_id, &mut graph);
 
     Ok(graph)
+}
+
+fn collect_stylesheet_links(handle: &Handle, base_url: Option<&Url>, out: &mut Vec<String>) {
+    if let NodeData::Element { name, attrs, .. } = &handle.data
+        && name.local.as_ref() == "link"
+    {
+        let attrs_borrowed = attrs.borrow();
+        let mut is_stylesheet = false;
+        let mut href = None;
+        for attr in attrs_borrowed.iter() {
+            match attr.name.local.as_ref() {
+                "rel" => {
+                    let rel = attr.value.to_string().to_ascii_lowercase();
+                    if rel.split_whitespace().any(|r| r == "stylesheet") {
+                        is_stylesheet = true;
+                    }
+                }
+                "href" => href = Some(attr.value.to_string()),
+                _ => {}
+            }
+        }
+        if is_stylesheet && let Some(raw_href) = href {
+            let resolved = resolve_href(&raw_href, base_url);
+            if !resolved.is_empty() && !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+    }
+
+    for child in handle.children.borrow().iter() {
+        collect_stylesheet_links(child, base_url, out);
+    }
+}
+
+fn collect_inline_style_tags(handle: &Handle, out: &mut Vec<String>) {
+    if let NodeData::Element { name, .. } = &handle.data
+        && name.local.as_ref() == "style"
+    {
+        let mut css_text = String::new();
+        for child in handle.children.borrow().iter() {
+            if let NodeData::Text { contents } = &child.data {
+                css_text.push_str(&contents.borrow());
+            }
+        }
+        if !css_text.trim().is_empty() {
+            out.push(css_text);
+        }
+        return;
+    }
+
+    for child in handle.children.borrow().iter() {
+        collect_inline_style_tags(child, out);
+    }
 }
 
 fn walk_dom(
@@ -64,8 +166,23 @@ fn walk_dom(
 
         match &child.data {
             NodeData::Text { contents } => {
-                let text = contents.borrow().trim().to_string();
+                let text = contents
+                    .borrow()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 if !text.is_empty() {
+                    let text_hints = LayoutHints {
+                        font_size_px: ctx.inherited.font_size_px,
+                        ..LayoutHints::default()
+                    };
+                    let text_visual = VisualStyle {
+                        text_color: ctx.inherited.text_color,
+                        font_bold: ctx.inherited.font_bold,
+                        text_align: ctx.inherited.text_align,
+                        ..VisualStyle::default()
+                    };
+
                     graph.add_node(SemanticNodeSpec {
                         parent: parent_id,
                         dom_node_id: current_dom_id,
@@ -73,7 +190,8 @@ fn walk_dom(
                         label: Some(text),
                         value: None,
                         visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
-                        layout_hints: LayoutHints::default(),
+                        layout_hints: text_hints,
+                        visual_style: text_visual,
                         provenance: ctx.provenance(),
                         allowed_actions: ActionCapabilities::READ,
                     });
@@ -82,7 +200,7 @@ fn walk_dom(
             NodeData::Element { name, attrs, .. } => {
                 let tag = name.local.as_ref();
 
-                // Descartar ruido no semántico
+                // Descartar ruido no semántico (los <style> y <link> ya se extrajeron previamente)
                 if matches!(
                     tag,
                     "script" | "style" | "noscript" | "meta" | "link" | "head" | "svg"
@@ -92,14 +210,27 @@ fn walk_dom(
 
                 let attrs_borrowed = attrs.borrow();
                 let mut visibility = VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT;
-                let mut layout_hints = LayoutHints::default();
+                let mut inline_style: Option<String> = None;
+                let mut elem_id: Option<String> = None;
+                let mut elem_classes: Vec<String> = Vec::new();
                 let mut href = String::new();
                 let mut src = None;
+                let mut data_src = None;
+                let mut srcset = None;
                 let mut alt = None;
                 let mut input_type = "text".to_string();
                 let mut input_value = None;
+                let mut input_size: Option<i32> = None;
+                let mut html_width: Option<HtmlWidth> = None;
+                let mut html_height: Option<i32> = None;
+                let mut html_align: Option<String> = None;
+                let mut html_bgcolor: Option<String> = None;
+                let mut html_colspan: Option<u16> = None;
+                let mut html_cellpadding: Option<u16> = None;
+                let mut html_cellspacing: Option<u16> = None;
                 let mut placeholder = None;
                 let mut aria_label = None;
+                let mut title_attr = None;
 
                 for attr in attrs_borrowed.iter() {
                     let attr_name = attr.name.local.as_ref();
@@ -113,16 +244,170 @@ fn walk_dom(
                                 VisibilityFlags::ARIA_HIDDEN | VisibilityFlags::CLIPPED_OR_HIDDEN,
                             );
                         }
-                        "style" => parse_inline_style(&val, &mut visibility, &mut layout_hints),
+                        "style" => inline_style = Some(val),
+                        "id" if !val.trim().is_empty() => elem_id = Some(val.trim().to_string()),
+                        "class" => {
+                            elem_classes = val
+                                .split_whitespace()
+                                .map(ToString::to_string)
+                                .collect();
+                        }
                         "href" => href = val,
-                        "src" => src = Some(val),
+                        "src" if !val.trim().is_empty() => src = Some(val),
+                        "data-src" if !val.trim().is_empty() => data_src = Some(val),
+                        "srcset" if !val.trim().is_empty() => srcset = Some(val),
                         "alt" => alt = Some(val),
                         "type" => input_type = val_lower.trim().to_string(),
                         "value" => input_value = Some(val),
+                        "size" => input_size = val.trim().parse::<i32>().ok(),
+                        "width" => html_width = parse_html_width(&val),
+                        "height" => html_height = parse_html_dim(&val),
+                        "align" => html_align = Some(val_lower.trim().to_string()),
+                        "bgcolor" => html_bgcolor = Some(val),
+                        "colspan" => {
+                            html_colspan = val.trim().parse::<u16>().ok().filter(|&c| c > 0);
+                        }
+                        "cellpadding" => html_cellpadding = val.trim().parse::<u16>().ok(),
+                        "cellspacing" => html_cellspacing = val.trim().parse::<u16>().ok(),
                         "placeholder" => placeholder = Some(val),
                         "aria-label" => aria_label = Some(val),
+                        "title" if !val.trim().is_empty() => title_attr = Some(val),
                         _ => {}
                     }
+                }
+
+                let elem_info = ElementMatchInfo {
+                    tag: tag.to_ascii_lowercase(),
+                    id: elem_id,
+                    classes: elem_classes,
+                };
+
+                let computed = ctx.stylesheet.compute_style(
+                    &ctx.ancestors,
+                    &elem_info,
+                    inline_style.as_deref(),
+                    visibility,
+                    &ctx.inherited,
+                );
+                visibility = computed.visibility;
+                let mut layout_hints = computed.layout_hints;
+                let mut visual_style = computed.visual_style;
+
+                // Aplicar atributos presentacionales HTML clásicos si CSS no los sobrescribió
+                if layout_hints.width_px.is_none()
+                    && visual_style.width_percent.is_none()
+                    && let Some(w) = html_width
+                {
+                    match w {
+                        HtmlWidth::Px(px) => layout_hints.width_px = Some(px),
+                        HtmlWidth::Percent(pct) => visual_style.width_percent = Some(pct),
+                    }
+                }
+                if layout_hints.height_px.is_none()
+                    && let Some(h) = html_height
+                {
+                    layout_hints.height_px = Some(h);
+                }
+                if tag == "input"
+                    && layout_hints.width_px.is_none()
+                    && visual_style.width_percent.is_none()
+                    && let Some(chars) = input_size
+                    && chars > 0
+                {
+                    layout_hints.width_px = Some((chars * 8).clamp(140, 580));
+                }
+                if visual_style.background_color.is_none()
+                    && let Some(raw_bg) = &html_bgcolor
+                    && let Some(color) = css::parse_css_color(raw_bg)
+                    && color.is_opaque()
+                {
+                    visual_style.background_color = Some(color);
+                    layout_hints.opaque_background = true;
+                }
+                if let Some(align) = html_align.as_deref() {
+                    match align {
+                        "center" => {
+                            visual_style.text_align = TextAlign::Center;
+                            visual_style.align_items_center = true;
+                        }
+                        "right" => visual_style.text_align = TextAlign::Right,
+                        "left" => visual_style.text_align = TextAlign::Left,
+                        _ => {}
+                    }
+                }
+
+                // Defaults estructurales de etiquetas HTML clásicas (Google, tablas, párrafos)
+                match tag {
+                    "center" => {
+                        visual_style.text_align = TextAlign::Center;
+                        visual_style.align_items_center = true;
+                        visual_style.justify_content = JustifyContentMode::Center;
+                    }
+                    "br" => {
+                        visual_style.is_line_break = true;
+                    }
+                    "a" | "button" | "input" | "img" => {
+                        if computed.explicit_display_inline.is_none() {
+                            visual_style.is_inline = true;
+                        }
+                    }
+                    "table" => {
+                        if let Some(cp) = html_cellpadding {
+                            visual_style.cell_padding_px = cp;
+                        }
+                        if let Some(cs) = html_cellspacing
+                            && visual_style.gap_px == 0
+                        {
+                            visual_style.gap_px = cs;
+                        }
+                    }
+                    "tr" => {
+                        visual_style.is_table_row = true;
+                        visual_style.flex_row = true;
+                        if visual_style.gap_px == 0 {
+                            visual_style.gap_px = 6;
+                        }
+                    }
+                    "td" => {
+                        visual_style.is_table_cell = true;
+                        visual_style.colspan = html_colspan.unwrap_or(1);
+                    }
+                    "th" => {
+                        visual_style.is_table_cell = true;
+                        visual_style.colspan = html_colspan.unwrap_or(1);
+                        visual_style.font_bold = true;
+                    }
+                    "p" | "li" if visual_style.margin.bottom == 0 => {
+                        visual_style.margin.bottom = 6;
+                    }
+                    _ => {}
+                }
+
+                // En HTML5 <input type="hidden"> jamás tiene caja visual ni debe ocupar espacio en layout
+                if tag == "input" && input_type == "hidden" {
+                    visibility.insert(VisibilityFlags::CLIPPED_OR_HIDDEN);
+                }
+
+                // Aplicar el estilo de <body> al nodo raíz Document (fondo de página + padding/margin)
+                if tag == "body" {
+                    if let Some(root) = graph.get_mut(graph.root) {
+                        root.visual_style = visual_style;
+                        root.layout_hints = layout_hints;
+                    }
+                    let mut body_ancestors = ctx.ancestors.clone();
+                    body_ancestors.push(elem_info);
+                    let body_ctx = WalkContext {
+                        doc_origin: ctx.doc_origin,
+                        base_url: ctx.base_url.clone(),
+                        origin: ctx.origin.clone(),
+                        trust_level: ctx.trust_level,
+                        source_kind: ctx.source_kind.clone(),
+                        stylesheet: ctx.stylesheet,
+                        ancestors: body_ancestors,
+                        inherited: computed.next_inherited,
+                    };
+                    walk_dom(child, parent_id, &body_ctx, next_dom_id, graph);
+                    continue;
                 }
 
                 // Si un contenedor está oculto, propagamos invisibilidad a todo su subárbol
@@ -135,6 +420,7 @@ fn walk_dom(
                         value: None,
                         visibility,
                         layout_hints,
+                        visual_style,
                         provenance: ctx.provenance(),
                         allowed_actions: ActionCapabilities::empty(),
                     });
@@ -142,8 +428,11 @@ fn walk_dom(
                 }
 
                 // Evaluar origen y degradar confianza si entramos en un iframe cross-origin o sin origen confiable
+                let mut next_ancestors = ctx.ancestors.clone();
+                next_ancestors.push(elem_info);
+
                 let next_ctx = if tag == "iframe" {
-                    build_iframe_context(ctx, src.as_deref())
+                    build_iframe_context(ctx, src.as_deref(), next_ancestors, computed.next_inherited)
                 } else {
                     WalkContext {
                         doc_origin: ctx.doc_origin,
@@ -151,11 +440,16 @@ fn walk_dom(
                         origin: ctx.origin.clone(),
                         trust_level: ctx.trust_level,
                         source_kind: ctx.source_kind.clone(),
+                        stylesheet: ctx.stylesheet,
+                        ancestors: next_ancestors,
+                        inherited: computed.next_inherited,
                     }
                 };
 
                 let mapped = match tag {
-                    "main" | "article" => Some((SemanticRole::MainContent, ActionCapabilities::READ, None)),
+                    "main" | "article" => {
+                        Some((SemanticRole::MainContent, ActionCapabilities::READ, None))
+                    }
                     "nav" => Some((SemanticRole::Navigation, ActionCapabilities::READ, None)),
                     "h1" => Some((SemanticRole::Heading { level: 1 }, ActionCapabilities::READ, None)),
                     "h2" => Some((SemanticRole::Heading { level: 2 }, ActionCapabilities::READ, None)),
@@ -178,12 +472,29 @@ fn walk_dom(
                         ActionCapabilities::READ | ActionCapabilities::CLICK,
                         None,
                     )),
+                    "input" if matches!(input_type.as_str(), "submit" | "button" | "reset") => {
+                        Some((
+                            SemanticRole::Button,
+                            ActionCapabilities::READ | ActionCapabilities::CLICK,
+                            None,
+                        ))
+                    }
                     "input" | "textarea" | "select" => {
                         let is_sensitive = matches!(input_type.as_str(), "password" | "hidden");
-                        let value = if tag == "input" { input_value } else { None };
+                        let value = if tag == "input" {
+                            input_value.clone()
+                        } else if tag == "select" {
+                            extract_select_display_value(child).map(|opt| format!("{opt} ▾"))
+                        } else {
+                            None
+                        };
                         Some((
                             SemanticRole::TextInput {
-                                input_type,
+                                input_type: if tag == "select" {
+                                    "select".to_string()
+                                } else {
+                                    input_type.clone()
+                                },
                                 is_sensitive,
                             },
                             ActionCapabilities::READ | ActionCapabilities::TYPE_TEXT,
@@ -196,15 +507,43 @@ fn walk_dom(
                         None,
                     )),
                     "table" => Some((SemanticRole::Table, ActionCapabilities::READ, None)),
-                    "img" => Some((SemanticRole::Image { alt }, ActionCapabilities::READ, None)),
-                    _ if layout_hints.is_non_default() => {
+                    "tr" | "td" | "th" | "center" | "br" => {
                         Some((SemanticRole::Container, ActionCapabilities::READ, None))
                     }
-                    _ => None, // Colapsa <div> y <span> estructurales sin estilo geométrico ni rol propio
+                    "img" => {
+                        let raw_src = src
+                            .or(data_src)
+                            .or_else(|| srcset.as_deref().and_then(first_srcset_url));
+                        let resolved_src = raw_src
+                            .as_deref()
+                            .map(|s| resolve_img_src(s, next_ctx.base_url.as_ref()))
+                            .filter(|s| !s.is_empty());
+                        Some((
+                            SemanticRole::Image {
+                                alt,
+                                src: resolved_src,
+                            },
+                            ActionCapabilities::READ,
+                            None,
+                        ))
+                    }
+                    "html" => None,
+                    _ if layout_hints.is_non_default() || visual_style.is_non_default() => {
+                        Some((SemanticRole::Container, ActionCapabilities::READ, None))
+                    }
+                    _ => None, // Colapsa wrappers estructurales sin estilo ni rol propio
                 };
 
                 let next_parent = if let Some((role, actions, value)) = mapped {
-                    let label = aria_label.or(placeholder);
+                    let is_input_button = tag == "input"
+                        && matches!(input_type.as_str(), "submit" | "button" | "reset");
+                    let label = if is_input_button {
+                        aria_label.or(input_value).or(placeholder).or(title_attr)
+                    } else if matches!(tag, "input" | "textarea" | "select") {
+                        aria_label.or(placeholder).or(title_attr)
+                    } else {
+                        aria_label.or(placeholder)
+                    };
                     graph.add_node(SemanticNodeSpec {
                         parent: parent_id,
                         dom_node_id: current_dom_id,
@@ -213,6 +552,7 @@ fn walk_dom(
                         value,
                         visibility,
                         layout_hints,
+                        visual_style,
                         provenance: next_ctx.provenance(),
                         allowed_actions: actions,
                     })
@@ -220,11 +560,117 @@ fn walk_dom(
                     parent_id
                 };
 
-                walk_dom(child, next_parent, &next_ctx, next_dom_id, graph);
+                // Los <option> de un <select> no se renderizan expandidos en flujo (solo la opción seleccionada)
+                if tag != "select" {
+                    walk_dom(child, next_parent, &next_ctx, next_dom_id, graph);
+                }
             }
             _ => {}
         }
     }
+}
+
+fn extract_select_display_value(select_handle: &Handle) -> Option<String> {
+    let mut first_option: Option<String> = None;
+    let mut selected_option: Option<String> = None;
+    collect_select_options(select_handle, &mut first_option, &mut selected_option);
+    selected_option.or(first_option)
+}
+
+fn collect_select_options(
+    handle: &Handle,
+    first_option: &mut Option<String>,
+    selected_option: &mut Option<String>,
+) {
+    for child in handle.children.borrow().iter() {
+        if let NodeData::Element { name, attrs, .. } = &child.data {
+            let tag = name.local.as_ref();
+            if tag == "option" {
+                let is_selected = attrs
+                    .borrow()
+                    .iter()
+                    .any(|a| a.name.local.as_ref() == "selected");
+                let text = collect_plain_text(child);
+                if !text.is_empty() {
+                    if first_option.is_none() {
+                        *first_option = Some(text.clone());
+                    }
+                    if is_selected && selected_option.is_none() {
+                        *selected_option = Some(text);
+                    }
+                }
+            } else if tag == "optgroup" {
+                collect_select_options(child, first_option, selected_option);
+            }
+        }
+    }
+}
+
+fn collect_plain_text(handle: &Handle) -> String {
+    let mut parts = Vec::new();
+    for child in handle.children.borrow().iter() {
+        match &child.data {
+            NodeData::Text { contents } => {
+                let normalized = contents
+                    .borrow()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if !normalized.is_empty() {
+                    parts.push(normalized);
+                }
+            }
+            NodeData::Element { .. } => {
+                let nested = collect_plain_text(child);
+                if !nested.is_empty() {
+                    parts.push(nested);
+                }
+            }
+            _ => {}
+        }
+    }
+    parts.join(" ")
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HtmlWidth {
+    Px(i32),
+    Percent(u8),
+}
+
+fn parse_html_width(raw: &str) -> Option<HtmlWidth> {
+    let trimmed = raw.trim();
+    if let Some(pct_str) = trimmed.strip_suffix('%') {
+        let pct = pct_str.trim().parse::<f32>().ok()?;
+        if pct.is_finite() && pct > 0.0 {
+            return Some(HtmlWidth::Percent(pct.round().clamp(1.0, 100.0) as u8));
+        }
+        return None;
+    }
+    parse_html_dim(trimmed).map(HtmlWidth::Px)
+}
+
+fn parse_html_dim(raw: &str) -> Option<i32> {
+    let trimmed = raw.trim();
+    if trimmed.ends_with('%') {
+        return None;
+    }
+    let clean = trimmed.strip_suffix("px").unwrap_or(trimmed).trim();
+    clean.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.round() as i32)
+}
+
+fn first_srcset_url(srcset: &str) -> Option<String> {
+    let first_entry = srcset.split(',').next()?.trim();
+    let url = first_entry.split_whitespace().next()?.trim();
+    (!url.is_empty()).then(|| url.to_string())
+}
+
+fn resolve_img_src(raw_src: &str, base_url: Option<&Url>) -> String {
+    let trimmed = raw_src.trim();
+    if trimmed.to_ascii_lowercase().starts_with("data:") {
+        return trimmed.to_string();
+    }
+    resolve_href(trimmed, base_url)
 }
 
 fn resolve_href(raw_href: &str, base_url: Option<&Url>) -> String {
@@ -240,7 +686,12 @@ fn resolve_href(raw_href: &str, base_url: Option<&Url>) -> String {
     trimmed.to_string()
 }
 
-fn build_iframe_context<'a>(parent_ctx: &WalkContext<'a>, src: Option<&str>) -> WalkContext<'a> {
+fn build_iframe_context<'a>(
+    parent_ctx: &WalkContext<'a>,
+    src: Option<&str>,
+    ancestors: Vec<ElementMatchInfo>,
+    inherited: InheritedStyle,
+) -> WalkContext<'a> {
     let resolved_origin = src.and_then(|raw| {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -265,6 +716,9 @@ fn build_iframe_context<'a>(parent_ctx: &WalkContext<'a>, src: Option<&str>) -> 
                 origin: iframe_origin,
                 trust_level: parent_ctx.trust_level,
                 source_kind: parent_ctx.source_kind.clone(),
+                stylesheet: parent_ctx.stylesheet,
+                ancestors,
+                inherited,
             };
         }
 
@@ -276,6 +730,9 @@ fn build_iframe_context<'a>(parent_ctx: &WalkContext<'a>, src: Option<&str>) -> 
             source_kind: SourceKind::CrossOriginIframe {
                 origin: iframe_origin,
             },
+            stylesheet: parent_ctx.stylesheet,
+            ancestors,
+            inherited,
         };
     }
 
@@ -287,167 +744,16 @@ fn build_iframe_context<'a>(parent_ctx: &WalkContext<'a>, src: Option<&str>) -> 
         source_kind: SourceKind::CrossOriginIframe {
             origin: "external-iframe".to_string(),
         },
+        stylesheet: parent_ctx.stylesheet,
+        ancestors,
+        inherited,
     }
-}
-
-fn parse_inline_style(
-    style: &str,
-    visibility: &mut VisibilityFlags,
-    hints: &mut LayoutHints,
-) {
-    for declaration in style.split(';') {
-        let Some((raw_prop, raw_val)) = declaration.split_once(':') else {
-            continue;
-        };
-
-        let prop = raw_prop.trim().to_ascii_lowercase();
-        let val = raw_val
-            .split("!important")
-            .next()
-            .unwrap_or(raw_val)
-            .trim()
-            .to_ascii_lowercase();
-
-        match prop.as_str() {
-            "display" if val == "none" => {
-                visibility.insert(VisibilityFlags::CLIPPED_OR_HIDDEN);
-            }
-            "visibility" if matches!(val.as_str(), "hidden" | "collapse") => {
-                visibility.insert(VisibilityFlags::CLIPPED_OR_HIDDEN);
-            }
-            "opacity" => {
-                let numeric = val.strip_suffix('%').unwrap_or(&val).trim();
-                if let Ok(parsed) = numeric.parse::<f32>()
-                    && parsed <= 0.0
-                {
-                    visibility.insert(VisibilityFlags::ZERO_OPACITY);
-                }
-            }
-            "font-size" => {
-                if is_tiny_font_size(&val) {
-                    visibility.insert(VisibilityFlags::TINY_FONT);
-                }
-                if let Some(px) = parse_px_i32(&val)
-                    && px > 0
-                {
-                    hints.font_size_px = Some(px.clamp(1, i32::from(u16::MAX)) as u16);
-                }
-            }
-            "color" if is_low_contrast_color(&val) => {
-                visibility.insert(VisibilityFlags::LOW_CONTRAST);
-            }
-            "width" => {
-                if let Some(px) = parse_px_i32(&val) {
-                    hints.width_px = Some(px);
-                }
-            }
-            "height" => {
-                if let Some(px) = parse_px_i32(&val) {
-                    hints.height_px = Some(px);
-                }
-            }
-            "left" => {
-                if let Some(px) = parse_px_i32(&val) {
-                    hints.left_px = Some(px);
-                }
-            }
-            "top" => {
-                if let Some(px) = parse_px_i32(&val) {
-                    hints.top_px = Some(px);
-                }
-            }
-            "position" if matches!(val.as_str(), "absolute" | "fixed") => {
-                hints.position_absolute = true;
-            }
-            "overflow" | "overflow-x" | "overflow-y"
-                if matches!(val.as_str(), "hidden" | "clip") =>
-            {
-                hints.overflow_hidden = true;
-            }
-            "z-index" => {
-                if let Ok(z) = val.parse::<i32>() {
-                    hints.z_index = z;
-                }
-            }
-            "background" | "background-color" if is_opaque_background(&val) => {
-                hints.opaque_background = true;
-            }
-            _ => {}
-        }
-    }
-}
-
-fn parse_px_i32(val: &str) -> Option<i32> {
-    let trimmed = val.trim();
-    if trimmed == "0" {
-        return Some(0);
-    }
-    let num_str = trimmed.strip_suffix("px")?;
-    let parsed = num_str.trim().parse::<f32>().ok()?;
-    if !parsed.is_finite() {
-        return None;
-    }
-    Some(parsed.round() as i32)
-}
-
-fn is_opaque_background(val: &str) -> bool {
-    let compact: String = val.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.is_empty()
-        || matches!(
-            compact.as_str(),
-            "none" | "transparent" | "inherit" | "initial" | "unset"
-        )
-    {
-        return false;
-    }
-    if compact.starts_with("rgba(") && (compact.ends_with(",0)") || compact.ends_with(",0.0)")) {
-        return false;
-    }
-    true
-}
-
-fn is_tiny_font_size(val: &str) -> bool {
-    let trimmed = val.trim();
-    if trimmed == "0" {
-        return true;
-    }
-
-    for (unit, max_tiny) in [
-        ("px", 1.0_f32),
-        ("pt", 1.0_f32),
-        ("em", 0.0_f32),
-        ("rem", 0.0_f32),
-        ("%", 0.0_f32),
-        ("vw", 0.0_f32),
-        ("vh", 0.0_f32),
-    ] {
-        if let Some(num_str) = trimmed.strip_suffix(unit)
-            && let Ok(num) = num_str.trim().parse::<f32>()
-        {
-            return num <= max_tiny;
-        }
-    }
-
-    false
-}
-
-fn is_low_contrast_color(val: &str) -> bool {
-    let compact: String = val.chars().filter(|c| !c.is_whitespace()).collect();
-    matches!(
-        compact.as_str(),
-        "white"
-            | "#fff"
-            | "#ffffff"
-            | "rgb(255,255,255)"
-            | "rgba(255,255,255,1)"
-            | "transparent"
-    ) || (compact.starts_with("rgba(") && (compact.ends_with(",0)") || compact.ends_with(",0.0)")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use semantic_dom::AgentSecurityPolicy;
+    use semantic_dom::{AgentSecurityPolicy, CssColor};
 
     fn strict_policy() -> AgentSecurityPolicy {
         AgentSecurityPolicy {
@@ -460,33 +766,44 @@ mod tests {
 
     #[test]
     fn inline_style_detects_hidden_patterns_without_false_positives() {
-        let mut hidden = VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT;
-        let mut hidden_hints = LayoutHints::default();
-        parse_inline_style(
-            "display: none !important; opacity: 0.0;",
-            &mut hidden,
-            &mut hidden_hints,
-        );
-        assert!(hidden.contains(VisibilityFlags::CLIPPED_OR_HIDDEN));
-        assert!(hidden.contains(VisibilityFlags::ZERO_OPACITY));
-        assert!(!hidden.is_human_readable());
+        let sheet = Stylesheet::default();
+        let el = ElementMatchInfo {
+            tag: "div".to_string(),
+            id: None,
+            classes: vec![],
+        };
 
-        let mut tiny = VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT;
-        let mut tiny_hints = LayoutHints::default();
-        parse_inline_style("font-size: 1px; color: #fff;", &mut tiny, &mut tiny_hints);
-        assert!(tiny.contains(VisibilityFlags::TINY_FONT));
-        assert!(tiny.contains(VisibilityFlags::LOW_CONTRAST));
-        assert!(!tiny.is_human_readable());
-
-        let mut readable = VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT;
-        let mut readable_hints = LayoutHints::default();
-        parse_inline_style(
-            "opacity: 0.9; font-size: 14px; color: #111; display: block;",
-            &mut readable,
-            &mut readable_hints,
+        let hidden = sheet.compute_style(
+            &[],
+            &el,
+            Some("display: none !important; opacity: 0.0;"),
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            &InheritedStyle::default(),
         );
-        assert!(readable.is_human_readable());
-        assert_eq!(readable_hints.font_size_px, Some(14));
+        assert!(hidden.visibility.contains(VisibilityFlags::CLIPPED_OR_HIDDEN));
+        assert!(hidden.visibility.contains(VisibilityFlags::ZERO_OPACITY));
+        assert!(!hidden.visibility.is_human_readable());
+
+        let tiny = sheet.compute_style(
+            &[],
+            &el,
+            Some("font-size: 1px; color: #fff;"),
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            &InheritedStyle::default(),
+        );
+        assert!(tiny.visibility.contains(VisibilityFlags::TINY_FONT));
+        assert!(tiny.visibility.contains(VisibilityFlags::LOW_CONTRAST));
+        assert!(!tiny.visibility.is_human_readable());
+
+        let readable = sheet.compute_style(
+            &[],
+            &el,
+            Some("opacity: 0.9; font-size: 14px; color: #111; display: block;"),
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            &InheritedStyle::default(),
+        );
+        assert!(readable.visibility.is_human_readable());
+        assert_eq!(readable.layout_hints.font_size_px, Some(14));
     }
 
     #[test]
@@ -527,6 +844,66 @@ mod tests {
 
         assert!(containers[2].layout_hints.opaque_background);
         assert_eq!(containers[2].layout_hints.z_index, 10);
+    }
+
+    #[test]
+    fn applies_embedded_and_external_stylesheets_and_extracts_link_hrefs() {
+        let html = r#"
+            <html>
+              <head>
+                <link rel="stylesheet" href="/assets/app.css" />
+                <style>
+                  body { background-color: #f0f0f2; }
+                  .card { width: 600px; margin: 2em auto; padding: 24px; background: #ffffff; border-radius: 8px; }
+                </style>
+              </head>
+              <body>
+                <div class="card">
+                  <h1>Styled Card</h1>
+                  <img src="/hero.png" alt="Hero" />
+                </div>
+              </body>
+            </html>
+        "#;
+
+        let links = extract_stylesheet_urls(html, "https://example.com");
+        assert_eq!(links, vec!["https://example.com/assets/app.css".to_string()]);
+
+        let ext_css = vec!["h1 { color: #1d4ed8; font-weight: bold; }".to_string()];
+        let graph = parse_html_to_semantic_with_css(html, "https://example.com", &ext_css)
+            .expect("parse with css");
+
+        assert_eq!(
+            graph.nodes[0].visual_style.background_color,
+            Some(CssColor::rgb(0xf0, 0xf0, 0xf2))
+        );
+        let card = graph
+            .nodes
+            .iter()
+            .find(|n| n.role == SemanticRole::Container)
+            .expect("styled card container");
+        assert!(card.visual_style.margin_x_auto);
+        assert_eq!(card.visual_style.border_radius_px, 8);
+        assert_eq!(card.layout_hints.width_px, Some(600));
+
+        let heading_text = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("Styled Card"))
+            .expect("heading text");
+        assert_eq!(
+            heading_text.visual_style.text_color,
+            Some(CssColor::rgb(0x1d, 0x4e, 0xd8))
+        );
+        assert!(heading_text.visual_style.font_bold);
+
+        assert!(graph.nodes.iter().any(|n| {
+            n.role
+                == SemanticRole::Image {
+                    alt: Some("Hero".to_string()),
+                    src: Some("https://example.com/hero.png".to_string()),
+                }
+        }));
     }
 
     #[test]
@@ -603,12 +980,138 @@ mod tests {
             .iter()
             .find(|n| n.label.as_deref() == Some("Iframe injection"))
             .expect("iframe payload recorded in raw graph");
-        assert_eq!(iframe_text.provenance.trust_level, TrustLevel::UntrustedExternal);
+        assert_eq!(
+            iframe_text.provenance.trust_level,
+            TrustLevel::UntrustedExternal
+        );
         assert_eq!(iframe_text.provenance.origin, "https://evil.example");
 
         let safe = graph.project_for_agent(&strict_policy());
         let texts: Vec<&str> = safe.iter().filter_map(|n| n.text.as_deref()).collect();
         assert!(texts.contains(&"Visible content"));
-        assert!(!texts.iter().any(|t| t.contains("injection") || t.contains("Ignore")));
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("injection") || t.contains("Ignore"))
+        );
+    }
+
+    #[test]
+    fn maps_submit_inputs_as_buttons_hides_hidden_inputs_and_reads_html_attrs() {
+        let html = r##"
+            <html>
+              <body bgcolor="#ffffff">
+                <center>
+                  <img src="/logo.png" width="272" height="92" alt="Search" />
+                  <form>
+                    <input type="hidden" name="hl" value="es" />
+                    <input type="text" name="q" size="55" />
+                    <input type="submit" value="Buscar con Google" />
+                  </form>
+                </center>
+                <table>
+                  <tr><td>Cell A</td><td>Cell B</td></tr>
+                </table>
+              </body>
+            </html>
+        "##;
+
+        let graph = parse_html_to_semantic(html, "https://www.google.com").expect("parse");
+
+        let img = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(n.role, SemanticRole::Image { .. }))
+            .expect("img");
+        assert_eq!(img.layout_hints.width_px, Some(272));
+        assert_eq!(img.layout_hints.height_px, Some(92));
+
+        let search_input = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(n.role, SemanticRole::TextInput { .. }))
+            .expect("search input");
+        assert_eq!(search_input.layout_hints.width_px, Some(440));
+
+        let submit_btn = graph
+            .nodes
+            .iter()
+            .find(|n| n.role == SemanticRole::Button)
+            .expect("submit mapped as Button");
+        assert_eq!(submit_btn.label.as_deref(), Some("Buscar con Google"));
+
+        // <input type="hidden"> debe haberse filtrado en la proyección
+        let safe = graph.project_for_agent(&strict_policy());
+        assert!(!safe.iter().any(|n| n.value.as_deref() == Some("es")));
+
+        // <tr> debe tener flex_row = true e is_table_row = true
+        assert!(graph.nodes.iter().any(|n| n.visual_style.is_table_row && n.visual_style.flex_row));
+    }
+
+    #[test]
+    fn parses_table_percent_widths_colspan_and_data_or_srcset_images() {
+        let html = r#"
+            <html>
+              <body>
+                <img data-src="images/pic.webp" alt="Lazy" />
+                <img srcset="//cdn.example.com/a.png 1x, //cdn.example.com/a@2x.png 2x" alt="HiDPI" />
+                <img src="data:image/png;base64,iVBORw0KGgo=" alt="Inline" />
+                <table cellpadding="6">
+                  <tr>
+                    <td width="25%">Left</td>
+                    <td width="50%" colspan="2">Center</td>
+                  </tr>
+                </table>
+              </body>
+            </html>
+        "#;
+
+        let graph = parse_html_to_semantic_with_base(
+            html,
+            "https://example.com/blog/post.html",
+            "https://example.com",
+            &[],
+        )
+        .expect("parse");
+
+        assert!(graph.nodes.iter().any(|n| {
+            n.role
+                == SemanticRole::Image {
+                    alt: Some("Lazy".to_string()),
+                    src: Some("https://example.com/blog/images/pic.webp".to_string()),
+                }
+        }));
+        assert!(graph.nodes.iter().any(|n| {
+            n.role
+                == SemanticRole::Image {
+                    alt: Some("HiDPI".to_string()),
+                    src: Some("https://cdn.example.com/a.png".to_string()),
+                }
+        }));
+        assert!(graph.nodes.iter().any(|n| {
+            n.role
+                == SemanticRole::Image {
+                    alt: Some("Inline".to_string()),
+                    src: Some("data:image/png;base64,iVBORw0KGgo=".to_string()),
+                }
+        }));
+
+        let table = graph
+            .nodes
+            .iter()
+            .find(|n| n.role == SemanticRole::Table)
+            .expect("table");
+        assert_eq!(table.visual_style.cell_padding_px, 6);
+
+        let cells: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.visual_style.is_table_cell)
+            .collect();
+        assert_eq!(cells.len(), 2);
+        assert_eq!(cells[0].visual_style.width_percent, Some(25));
+        assert_eq!(cells[0].visual_style.colspan, 1);
+        assert_eq!(cells[1].visual_style.width_percent, Some(50));
+        assert_eq!(cells[1].visual_style.colspan, 2);
     }
 }

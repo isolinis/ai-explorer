@@ -77,7 +77,10 @@ pub enum SemanticRole {
     TextInput { input_type: String, is_sensitive: bool },
     Form,
     Table,
-    Image { alt: Option<String> },
+    Image {
+        alt: Option<String>,
+        src: Option<String>,
+    },
 }
 
 impl SemanticRole {
@@ -113,8 +116,8 @@ impl fmt::Display for SemanticRole {
             } => write!(f, "TextInput({input_type})"),
             Self::Form => write!(f, "Form"),
             Self::Table => write!(f, "Table"),
-            Self::Image { alt: Some(alt) } => write!(f, "Image({alt})"),
-            Self::Image { alt: None } => write!(f, "Image"),
+            Self::Image { alt: Some(alt), .. } => write!(f, "Image({alt})"),
+            Self::Image { alt: None, .. } => write!(f, "Image"),
         }
     }
 }
@@ -126,6 +129,123 @@ bitflags! {
         const CLICK     = 0b0010;
         const TYPE_TEXT = 0b0100;
         const SUBMIT    = 0b1000;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CssColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl CssColor {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    pub const fn is_opaque(&self) -> bool {
+        self.a > 0
+    }
+
+    pub fn relative_luminance(&self) -> f32 {
+        fn channel(c: u8) -> f32 {
+            let s = f32::from(c) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(self.r) + 0.7152 * channel(self.g) + 0.0722 * channel(self.b)
+    }
+
+    pub fn contrast_ratio(&self, other: &Self) -> f32 {
+        let l1 = self.relative_luminance();
+        let l2 = other.relative_luminance();
+        let (bright, dark) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (bright + 0.05) / (dark + 0.05)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EdgesPx {
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub left: i32,
+}
+
+impl EdgesPx {
+    pub const fn all(v: i32) -> Self {
+        Self {
+            top: v,
+            right: v,
+            bottom: v,
+            left: v,
+        }
+    }
+
+    pub const fn is_zero(&self) -> bool {
+        self.top == 0 && self.right == 0 && self.bottom == 0 && self.left == 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JustifyContentMode {
+    #[default]
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+    SpaceAround,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualStyle {
+    pub background_color: Option<CssColor>,
+    pub text_color: Option<CssColor>,
+    pub border_color: Option<CssColor>,
+    pub border_width_px: u8,
+    pub border_radius_px: u16,
+    pub padding: EdgesPx,
+    pub margin: EdgesPx,
+    pub margin_x_auto: bool,
+    pub max_width_px: Option<i32>,
+    pub width_percent: Option<u8>,
+    pub flex_row: bool,
+    pub flex_row_reverse: bool,
+    pub flex_grow: u8,
+    pub is_inline: bool,
+    pub is_line_break: bool,
+    pub float_right: bool,
+    pub align_items_center: bool,
+    pub justify_content: JustifyContentMode,
+    pub is_table_row: bool,
+    pub is_table_cell: bool,
+    pub colspan: u16,
+    pub cell_padding_px: u16,
+    pub gap_px: u16,
+    pub font_bold: bool,
+    pub text_align: TextAlign,
+}
+
+impl VisualStyle {
+    pub fn is_non_default(&self) -> bool {
+        *self != Self::default()
     }
 }
 
@@ -160,6 +280,8 @@ pub struct SemanticNode {
     pub visibility: VisibilityFlags,
     #[serde(default)]
     pub layout_hints: LayoutHints,
+    #[serde(default)]
+    pub visual_style: VisualStyle,
     pub provenance: Provenance,
     pub allowed_actions: ActionCapabilities,
 }
@@ -173,6 +295,7 @@ pub struct SemanticNodeSpec {
     pub value: Option<String>,
     pub visibility: VisibilityFlags,
     pub layout_hints: LayoutHints,
+    pub visual_style: VisualStyle,
     pub provenance: Provenance,
     pub allowed_actions: ActionCapabilities,
 }
@@ -200,6 +323,7 @@ impl SemanticGraph {
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: Provenance {
                 origin,
                 source_kind: SourceKind::MainDocument,
@@ -248,6 +372,7 @@ impl SemanticGraph {
             value: spec.value,
             visibility: spec.visibility,
             layout_hints: spec.layout_hints,
+            visual_style: spec.visual_style,
             provenance: spec.provenance,
             allowed_actions: spec.allowed_actions,
         });
@@ -276,6 +401,9 @@ impl SemanticGraph {
         };
 
         if !self.is_node_allowed(node, policy) {
+            return;
+        }
+        if node.visual_style.is_line_break {
             return;
         }
 
@@ -377,6 +505,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::CLIPPED_OR_HIDDEN,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: web_provenance("https://example.com", TrustLevel::WebContent),
             allowed_actions: ActionCapabilities::READ,
         });
@@ -390,6 +519,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: web_provenance("https://example.com", TrustLevel::WebContent),
             allowed_actions: ActionCapabilities::READ,
         });
@@ -402,6 +532,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: Provenance {
                 origin: "https://evil.example".to_string(),
                 source_kind: SourceKind::CrossOriginIframe {
@@ -421,6 +552,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: web_provenance("https://example.com", TrustLevel::WebContent),
             allowed_actions: ActionCapabilities::READ,
         });
@@ -451,6 +583,7 @@ mod tests {
             value: Some("super-secret".to_string()),
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: web_provenance("https://example.com", TrustLevel::WebContent),
             allowed_actions: ActionCapabilities::READ | ActionCapabilities::TYPE_TEXT,
         });
@@ -491,6 +624,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: web_provenance("https://example.com", TrustLevel::WebContent),
             allowed_actions: ActionCapabilities::READ | ActionCapabilities::CLICK,
         });
@@ -525,6 +659,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: web_provenance("https://example.com", TrustLevel::WebContent),
             allowed_actions: ActionCapabilities::READ,
         });
@@ -560,12 +695,20 @@ mod tests {
         );
         assert_eq!(
             SemanticRole::Image {
-                alt: Some("Logo".to_string())
+                alt: Some("Logo".to_string()),
+                src: None,
             }
             .to_string(),
             "Image(Logo)"
         );
-        assert_eq!(SemanticRole::Image { alt: None }.to_string(), "Image");
+        assert_eq!(
+            SemanticRole::Image {
+                alt: None,
+                src: None,
+            }
+            .to_string(),
+            "Image"
+        );
     }
 
     #[test]
@@ -579,6 +722,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: web_provenance("https://example.com", TrustLevel::WebContent),
             allowed_actions: ActionCapabilities::READ,
         });
@@ -590,6 +734,7 @@ mod tests {
             value: None,
             visibility: VisibilityFlags::VISIBLE,
             layout_hints: LayoutHints::default(),
+            visual_style: VisualStyle::default(),
             provenance: web_provenance("https://example.com", TrustLevel::WebContent),
             allowed_actions: ActionCapabilities::READ,
         });

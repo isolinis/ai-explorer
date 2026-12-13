@@ -52,6 +52,7 @@ fn basic_article_fixture_extracts_full_semantic_structure() {
         node.role
             == SemanticRole::Image {
                 alt: Some("AI Explorer Logo".to_string()),
+                src: Some("https://example.com/logo.png".to_string()),
             }
     }));
     assert!(safe

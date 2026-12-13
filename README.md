@@ -24,6 +24,7 @@ engine-net -> engine-parser -> engine-layout (Taffy) -> semantic-dom
 | `engine-render` | Backend-agnostic `DisplayList`, standalone SVG renderer with Set-of-Marks (`#id`) badges and security diagnostic overlays, plus ASCII terminal wireframe preview. |
 | `ai-runtime` | Policy-enforced `AgentSession` with ancestor-chain security guards, `PageLoader` abstraction, origin/budget limits, redacted `AuditEntry` logs, and policy-filtered LLM tool JSON schemas. |
 | `ai-explorer-cli` | CLI supporting one-shot inspection, JSON export, SVG/ASCII visual rendering, scripted `--actions` execution, and an interactive `--repl`. |
+| `ai-explorer-gui` | Native Rust desktop browser (`eframe`/`egui`) rendering `DisplayList` with clickable Set-of-Marks badges, Security X-Ray overlay, live policy switches, audit log, offline Copilot, and optional BYO-key Ollama/OpenAI tool calling. |
 
 ## Quick Start
 
@@ -35,7 +36,25 @@ cd ai-explorer
 cargo test --workspace
 ```
 
-### 1. View CLI Help
+### 1. Launch the Native Desktop Browser (`ai-explorer-gui`)
+
+```bash
+cargo run -p ai-explorer-gui
+```
+
+Or open a specific URL/fixture directly:
+
+```bash
+cargo run -p ai-explorer-gui -- https://example.com
+```
+
+Inside the desktop window:
+- Use the **Demos ▾** menu or address bar to load live sites or security fixtures.
+- Toggle **X-Ray** and **#ID** in the top bar to see Set-of-Marks badges and dashed red/purple/amber security diagnostic boxes for blocked prompt-injection/iframe/sensitive traps.
+- Click elements or scroll directly on the semantic canvas—every action goes through `ai-runtime`'s policy gate and is recorded in the **Audit** tab.
+- Use the **Copilot** tab offline (`summarize`, `audit`, `find <text>`, `click <id|text>`, `scroll down`) or enable **Live LLM Settings** with a local Ollama or OpenAI-compatible endpoint.
+
+### 2. View CLI Help
 
 ```bash
 cargo run -p ai-explorer-cli -- --help
