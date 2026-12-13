@@ -29,6 +29,41 @@ struct CliConfig {
     render_svg_path: Option<String>,
     render_ascii: bool,
     security_overlay: bool,
+    show_help: bool,
+}
+
+fn usage_text() -> &'static str {
+    "ai-explorer-cli — AI-first semantic browser CLI
+
+USAGE:
+  ai-explorer-cli [OPTIONS] [URL_OR_FIXTURE]
+
+OPTIONS:
+  -h, --help                 Show this help message and exit
+      --json                 Emit structured JSON output
+      --viewport <WxH>       Set viewport dimensions (default: 1280x720)
+      --viewport-only        Filter observations and actions to IN_VIEWPORT nodes
+      --show-layout          Include layout bounding boxes in text output
+      --allow-type           Permit TYPE_TEXT actions in the security policy
+      --allow-submit         Permit SUBMIT actions in the security policy
+      --allow-sensitive      Allow sensitive fields structurally (values stay redacted)
+      --same-origin-only     Block cross-origin navigation
+      --print-tools          Print policy-filtered LLM tool JSON schemas and exit
+      --actions <FILE.json>  Execute a JSON array of AgentActions and report results
+      --repl                 Start an interactive terminal session
+      --render-svg <FILE>    Render viewport SVG (with Set-of-Marks badges) to FILE
+      --render-ascii         Render an 80x24 ASCII wireframe preview to stdout
+      --security-overlay     Show dashed diagnostic boxes for blocked nodes in renders
+
+REPL COMMANDS:
+  observe | click <id> | type <id> <text> | submit <id> | scroll <dx> <dy>
+  navigate <target> | back | render <out.svg> | ascii | overlay <on|off>
+  tools | audit | help | quit
+
+EXAMPLES:
+  ai-explorer-cli --show-layout https://example.com
+  ai-explorer-cli --render-ascii --security-overlay tests/fixtures/layout_attacks.html
+  ai-explorer-cli --viewport-only --allow-type --allow-submit --actions tests/fixtures/sample_actions.json tests/fixtures/interactive_form.html"
 }
 
 impl CliConfig {
@@ -98,11 +133,13 @@ where
     let mut render_svg_path = None;
     let mut render_ascii = false;
     let mut security_overlay = false;
+    let mut show_help = false;
     let mut target = None;
 
     let mut iter = args.into_iter().map(Into::into);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
+            "-h" | "--help" => show_help = true,
             "--json" => json_output = true,
             "--viewport-only" => viewport_only = true,
             "--show-layout" => show_layout = true,
@@ -142,6 +179,9 @@ where
             other if other.starts_with("--render-svg=") => {
                 render_svg_path = Some(other["--render-svg=".len()..].to_string());
             }
+            unknown if unknown.starts_with('-') => {
+                bail!("unknown option '{unknown}' (run with --help for usage)");
+            }
             _ if target.is_none() => target = Some(arg),
             _ => {}
         }
@@ -163,6 +203,7 @@ where
         render_svg_path,
         render_ascii,
         security_overlay,
+        show_help,
     })
 }
 
@@ -449,6 +490,10 @@ async fn run_repl(
 #[tokio::main]
 async fn main() -> Result<()> {
     let config = parse_cli_args(env::args().skip(1))?;
+    if config.show_help {
+        println!("{}", usage_text());
+        return Ok(());
+    }
     let runtime_config = config.runtime_config();
     let render_options = config.render_options();
 
@@ -583,6 +628,51 @@ mod tests {
 
         assert!(parse_cli_args(["--viewport", "bad"]).is_err());
         assert!(parse_cli_args(["--actions"]).is_err());
+        assert!(parse_cli_args(["--unknown-flag"]).is_err());
+        assert!(parse_cli_args(["-h"]).expect("short help").show_help);
+        assert!(parse_cli_args(["--help"]).expect("long help").show_help);
+    }
+
+    #[tokio::test]
+    async fn sample_actions_fixture_runs_cleanly_against_interactive_form() {
+        let loader = DefaultPageLoader;
+        let form_path = fixture_path("interactive_form.html");
+        let actions_path = fixture_path("sample_actions.json");
+        let raw_actions = fs::read_to_string(&actions_path).expect("sample actions readable");
+        let actions: Vec<AgentAction> =
+            serde_json::from_str(&raw_actions).expect("sample actions valid JSON");
+
+        let cfg = parse_cli_args([
+            "--viewport-only",
+            "--allow-type",
+            "--allow-submit",
+            &form_path,
+        ])
+        .expect("args");
+        let mut session = AgentSession::open(
+            &cfg.target,
+            &loader,
+            cfg.viewport,
+            cfg.runtime_config(),
+        )
+        .await
+        .expect("open session");
+
+        let report = run_actions_script(&mut session, actions, &loader, true, false)
+            .await
+            .expect("run sample script");
+
+        assert_eq!(session.audit_log().len(), 5);
+        assert_eq!(session.audit_log()[0].decision, AuditDecision::Allowed);
+        assert_eq!(session.audit_log()[1].decision, AuditDecision::Allowed);
+        assert_eq!(
+            session.audit_log()[2].decision,
+            AuditDecision::Denied(ai_runtime::PolicyDenialReason::SensitiveFieldBlocked)
+        );
+        assert_eq!(session.audit_log()[3].decision, AuditDecision::Allowed);
+        assert_eq!(session.audit_log()[4].decision, AuditDecision::Allowed);
+        assert!(report.contains("rust semantic browser"));
+        assert!(!report.contains("blocked-secret-attempt"));
     }
 
     #[test]

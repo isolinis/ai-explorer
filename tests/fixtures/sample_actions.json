@@ -1,0 +1,25 @@
+[
+  {
+    "action": "type_text",
+    "node_id": 8,
+    "text": "rust semantic browser"
+  },
+  {
+    "action": "submit",
+    "form_id": 7
+  },
+  {
+    "action": "type_text",
+    "node_id": 9,
+    "text": "blocked-secret-attempt"
+  },
+  {
+    "action": "scroll",
+    "delta_x": 0,
+    "delta_y": 900
+  },
+  {
+    "action": "click",
+    "node_id": 14
+  }
+]
