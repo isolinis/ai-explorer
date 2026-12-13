@@ -9,6 +9,7 @@ dependencies = [
  "ai-runtime",
  "anyhow",
  "engine-layout",
+ "engine-render",
  "semantic-dom",
  "serde_json",
  "tokio",
@@ -181,7 +182,10 @@ name = "engine-render"
 version = "0.1.0"
 dependencies = [
  "engine-layout",
+ "engine-parser",
  "semantic-dom",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

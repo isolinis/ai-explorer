@@ -4,6 +4,7 @@ use ai_runtime::{
 };
 use anyhow::{Result, anyhow, bail};
 use engine_layout::Viewport;
+use engine_render::{RenderOptions, build_display_list, render_ascii, render_svg};
 use semantic_dom::{ActionCapabilities, AgentSecurityPolicy, SemanticNodeId, TrustLevel};
 use serde_json::json;
 use std::io::{self, BufRead, Write};
@@ -25,9 +26,19 @@ struct CliConfig {
     print_tools: bool,
     actions_file: Option<String>,
     repl: bool,
+    render_svg_path: Option<String>,
+    render_ascii: bool,
+    security_overlay: bool,
 }
 
 impl CliConfig {
+    fn render_options(&self) -> RenderOptions {
+        RenderOptions {
+            show_security_overlay: self.security_overlay,
+            ..RenderOptions::default()
+        }
+    }
+
     fn runtime_config(&self) -> RuntimeConfig {
         let mut permitted_actions = ActionCapabilities::READ | ActionCapabilities::CLICK;
         if self.allow_type {
@@ -84,6 +95,9 @@ where
     let mut print_tools = false;
     let mut actions_file = None;
     let mut repl = false;
+    let mut render_svg_path = None;
+    let mut render_ascii = false;
+    let mut security_overlay = false;
     let mut target = None;
 
     let mut iter = args.into_iter().map(Into::into);
@@ -98,6 +112,8 @@ where
             "--same-origin-only" => same_origin_only = true,
             "--print-tools" => print_tools = true,
             "--repl" => repl = true,
+            "--render-ascii" => render_ascii = true,
+            "--security-overlay" => security_overlay = true,
             "--viewport" => {
                 let raw = iter
                     .next()
@@ -117,6 +133,15 @@ where
             other if other.starts_with("--actions=") => {
                 actions_file = Some(other["--actions=".len()..].to_string());
             }
+            "--render-svg" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| anyhow!("--render-svg requires an output SVG path"))?;
+                render_svg_path = Some(raw);
+            }
+            other if other.starts_with("--render-svg=") => {
+                render_svg_path = Some(other["--render-svg=".len()..].to_string());
+            }
             _ if target.is_none() => target = Some(arg),
             _ => {}
         }
@@ -135,6 +160,9 @@ where
         print_tools,
         actions_file,
         repl,
+        render_svg_path,
+        render_ascii,
+        security_overlay,
     })
 }
 
@@ -186,6 +214,9 @@ enum ReplCommand {
     Action(AgentAction),
     Tools,
     Audit,
+    RenderSvg(String),
+    Ascii,
+    Overlay(bool),
     Help,
     Quit,
 }
@@ -205,6 +236,21 @@ fn parse_repl_command(line: &str) -> Result<Option<ReplCommand>> {
         "observe" | "obs" => Ok(Some(ReplCommand::Observe)),
         "tools" => Ok(Some(ReplCommand::Tools)),
         "audit" => Ok(Some(ReplCommand::Audit)),
+        "ascii" => Ok(Some(ReplCommand::Ascii)),
+        "render" => {
+            let path = trimmed
+                .split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("usage: render <output.svg>"))?
+                .to_string();
+            Ok(Some(ReplCommand::RenderSvg(path)))
+        }
+        "overlay" => match arg1.map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("on" | "true" | "1") => Ok(Some(ReplCommand::Overlay(true))),
+            Some("off" | "false" | "0") => Ok(Some(ReplCommand::Overlay(false))),
+            _ => bail!("usage: overlay <on|off>"),
+        },
         "help" | "?" => Ok(Some(ReplCommand::Help)),
         "quit" | "exit" => Ok(Some(ReplCommand::Quit)),
         "back" => Ok(Some(ReplCommand::Action(AgentAction::Back))),
@@ -298,11 +344,32 @@ async fn run_actions_script(
     Ok(out.join("\n"))
 }
 
+fn render_session_svg(session: &AgentSession, options: &RenderOptions) -> String {
+    let dl = build_display_list(
+        session.graph(),
+        session.layout_tree(),
+        &session.config().policy,
+        options,
+    );
+    render_svg(&dl, options)
+}
+
+fn render_session_ascii(session: &AgentSession, options: &RenderOptions) -> String {
+    let dl = build_display_list(
+        session.graph(),
+        session.layout_tree(),
+        &session.config().policy,
+        options,
+    );
+    render_ascii(&dl, 80, 24)
+}
+
 async fn run_repl(
     session: &mut AgentSession,
     loader: &DefaultPageLoader,
     show_layout: bool,
     json_output: bool,
+    mut render_options: RenderOptions,
 ) -> Result<()> {
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -328,7 +395,7 @@ async fn run_repl(
             ReplCommand::Help => {
                 writeln!(
                     stdout,
-                    "Commands: observe | click <id> | type <id> <text> | submit <id> | scroll <dx> <dy> | navigate <target> | back | tools | audit | quit"
+                    "Commands: observe | click <id> | type <id> <text> | submit <id> | scroll <dx> <dy> | navigate <target> | back | render <out.svg> | ascii | overlay <on|off> | tools | audit | quit"
                 )?;
             }
             ReplCommand::Observe => {
@@ -353,6 +420,18 @@ async fn run_repl(
                     serde_json::to_string_pretty(session.audit_log())?
                 )?;
             }
+            ReplCommand::RenderSvg(path) => {
+                let svg = render_session_svg(session, &render_options);
+                fs::write(&path, svg)?;
+                writeln!(stdout, "Rendered SVG to {path}")?;
+            }
+            ReplCommand::Ascii => {
+                writeln!(stdout, "{}", render_session_ascii(session, &render_options))?;
+            }
+            ReplCommand::Overlay(enabled) => {
+                render_options.show_security_overlay = enabled;
+                writeln!(stdout, "Security overlay: {}", if enabled { "on" } else { "off" })?;
+            }
             ReplCommand::Action(action) => match session.execute(action, loader).await {
                 Ok(outcome) => {
                     writeln!(stdout, "{}", serde_json::to_string(&outcome)?)?;
@@ -371,6 +450,7 @@ async fn run_repl(
 async fn main() -> Result<()> {
     let config = parse_cli_args(env::args().skip(1))?;
     let runtime_config = config.runtime_config();
+    let render_options = config.render_options();
 
     if config.print_tools {
         let tools = tool_definitions_for_policy(&runtime_config.policy);
@@ -395,11 +475,42 @@ async fn main() -> Result<()> {
         )
         .await?;
         println!("{report}");
+        if let Some(svg_path) = &config.render_svg_path {
+            let svg = render_session_svg(&session, &render_options);
+            fs::write(svg_path, svg)?;
+            eprintln!("Rendered SVG to {svg_path}");
+        }
+        if config.render_ascii {
+            println!("{}", render_session_ascii(&session, &render_options));
+        }
         return Ok(());
     }
 
     if config.repl {
-        return run_repl(&mut session, &loader, config.show_layout, config.json_output).await;
+        return run_repl(
+            &mut session,
+            &loader,
+            config.show_layout,
+            config.json_output,
+            render_options,
+        )
+        .await;
+    }
+
+    if let Some(svg_path) = &config.render_svg_path {
+        let svg = render_session_svg(&session, &render_options);
+        fs::write(svg_path, svg)?;
+        println!("Rendered SVG to {svg_path}");
+        if !config.render_ascii && !config.json_output {
+            return Ok(());
+        }
+    }
+
+    if config.render_ascii {
+        println!("{}", render_session_ascii(&session, &render_options));
+        if !config.json_output {
+            return Ok(());
+        }
     }
 
     let observation = session.observe();
@@ -438,6 +549,10 @@ mod tests {
             "--same-origin-only",
             "--actions",
             "script.json",
+            "--render-svg",
+            "out.svg",
+            "--render-ascii",
+            "--security-overlay",
             "tests/fixtures/interactive_form.html",
         ])
         .expect("parse flags");
@@ -452,6 +567,9 @@ mod tests {
         assert!(cfg.allow_sensitive);
         assert!(cfg.same_origin_only);
         assert_eq!(cfg.actions_file.as_deref(), Some("script.json"));
+        assert_eq!(cfg.render_svg_path.as_deref(), Some("out.svg"));
+        assert!(cfg.render_ascii);
+        assert!(cfg.security_overlay);
 
         let runtime_cfg = cfg.runtime_config();
         assert!(
@@ -510,8 +628,49 @@ mod tests {
             Some(ReplCommand::Action(AgentAction::Back))
         );
         assert_eq!(parse_repl_command("audit").unwrap(), Some(ReplCommand::Audit));
+        assert_eq!(
+            parse_repl_command("render out.svg").unwrap(),
+            Some(ReplCommand::RenderSvg("out.svg".to_string()))
+        );
+        assert_eq!(parse_repl_command("ascii").unwrap(), Some(ReplCommand::Ascii));
+        assert_eq!(
+            parse_repl_command("overlay on").unwrap(),
+            Some(ReplCommand::Overlay(true))
+        );
+        assert_eq!(
+            parse_repl_command("overlay off").unwrap(),
+            Some(ReplCommand::Overlay(false))
+        );
         assert_eq!(parse_repl_command("quit").unwrap(), Some(ReplCommand::Quit));
         assert!(parse_repl_command("invalid_cmd").is_err());
+    }
+
+    #[tokio::test]
+    async fn render_helpers_generate_svg_and_ascii_without_leaking_attacks() {
+        let loader = DefaultPageLoader;
+        let path = fixture_path("layout_attacks.html");
+        let cfg = parse_cli_args(["--security-overlay", &path]).expect("args");
+        let session = AgentSession::open(
+            &cfg.target,
+            &loader,
+            cfg.viewport,
+            cfg.runtime_config(),
+        )
+        .await
+        .expect("session");
+
+        let svg = render_session_svg(&session, &cfg.render_options());
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("Layout Security Demo"));
+        assert!(svg.contains("BLOCKED[HIDDEN]"));
+        assert!(!svg.contains("OVERLAY_OCCLUDED_INJECTION"));
+        assert!(!svg.contains("OFFSCREEN_LEFT_INJECTION"));
+        assert!(!svg.contains("ZERO_SIZE_CLIPPED_INJECTION"));
+
+        let ascii = render_session_ascii(&session, &cfg.render_options());
+        assert!(ascii.contains("Layout Security Demo"));
+        assert!(ascii.contains("BLOCKED[HIDDEN]"));
+        assert!(!ascii.contains("OVERLAY_OCCLUDED_INJECTION"));
     }
 
     #[tokio::test]
