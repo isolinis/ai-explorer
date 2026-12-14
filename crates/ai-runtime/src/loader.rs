@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use engine_net::{build_http_client, extract_origin, fetch_page};
-use engine_parser::{extract_meta_refresh, extract_stylesheet_urls};
+use engine_parser::{extract_meta_refresh, extract_script_urls, extract_stylesheet_urls};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -9,6 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 const MAX_EXTERNAL_STYLESHEETS: usize = 8;
+const MAX_EXTERNAL_SCRIPTS: usize = 8;
+const MAX_EXTERNAL_SCRIPT_BYTES: usize = 512 * 1024;
 const MAX_META_REFRESH_HOPS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,10 +20,20 @@ pub struct LoadedPage {
     pub html: String,
     #[serde(default)]
     pub stylesheets: Vec<String>,
+    #[serde(default)]
+    pub scripts: HashMap<String, String>,
 }
 
 pub trait PageLoader {
     fn load(&self, target: &str) -> impl Future<Output = Result<LoadedPage>> + Send;
+
+    fn load_with_options(
+        &self,
+        target: &str,
+        _fetch_scripts: bool,
+    ) -> impl Future<Output = Result<LoadedPage>> + Send {
+        self.load(target)
+    }
 }
 
 /// Normaliza la entrada de barra de direcciones al estilo de Chrome/Edge:
@@ -68,6 +80,10 @@ pub struct DefaultPageLoader;
 
 impl PageLoader for DefaultPageLoader {
     async fn load(&self, target: &str) -> Result<LoadedPage> {
+        self.load_with_options(target, true).await
+    }
+
+    async fn load_with_options(&self, target: &str, fetch_scripts: bool) -> Result<LoadedPage> {
         let normalized = normalize_target(target);
         if normalized.starts_with("http://") || normalized.starts_with("https://") {
             let mut page = fetch_page(&normalized).await?;
@@ -98,11 +114,18 @@ impl PageLoader for DefaultPageLoader {
 
             let css_urls = extract_stylesheet_urls(&page.html, &page.url);
             let stylesheets = fetch_external_stylesheets(&css_urls, None).await;
+            let scripts = if fetch_scripts {
+                let script_urls = extract_script_urls(&page.html, &page.url, &page.origin);
+                fetch_external_scripts(&script_urls, None).await
+            } else {
+                HashMap::new()
+            };
             Ok(LoadedPage {
                 url: page.url,
                 origin: page.origin,
                 html: page.html,
                 stylesheets,
+                scripts,
             })
         } else {
             let raw_bytes = fs::read(&normalized)
@@ -111,11 +134,19 @@ impl PageLoader for DefaultPageLoader {
             let base_dir = Path::new(&normalized).parent();
             let css_urls = extract_stylesheet_urls(&html, "file://local-fixture");
             let stylesheets = fetch_external_stylesheets(&css_urls, base_dir).await;
+            let scripts = if fetch_scripts {
+                let script_urls =
+                    extract_script_urls(&html, "file://local-fixture", "file://local-fixture");
+                fetch_external_scripts(&script_urls, base_dir).await
+            } else {
+                HashMap::new()
+            };
             Ok(LoadedPage {
                 url: normalized,
                 origin: "file://local-fixture".to_string(),
                 html,
                 stylesheets,
+                scripts,
             })
         }
     }
@@ -160,6 +191,45 @@ async fn fetch_external_stylesheets(urls: &[String], local_base_dir: Option<&Pat
     out
 }
 
+async fn fetch_external_scripts(
+    urls: &[String],
+    local_base_dir: Option<&Path>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if urls.is_empty() {
+        return out;
+    }
+
+    let client = build_http_client().ok();
+    for script_url in urls.iter().take(MAX_EXTERNAL_SCRIPTS) {
+        if script_url.starts_with("http://") || script_url.starts_with("https://") {
+            if let Some(http) = &client
+                && let Ok(resp) = http
+                    .get(script_url)
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                && resp.status().is_success()
+                && let Ok(bytes) = resp.bytes().await
+                && bytes.len() <= MAX_EXTERNAL_SCRIPT_BYTES
+            {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                out.insert(script_url.clone(), text);
+            }
+        } else if let Some(dir) = local_base_dir {
+            let candidate = dir.join(script_url);
+            if let Ok(bytes) = fs::read(candidate)
+                && bytes.len() <= MAX_EXTERNAL_SCRIPT_BYTES
+            {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                out.insert(script_url.clone(), text);
+            }
+        }
+    }
+
+    out
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct MemoryPageLoader {
     pages: HashMap<String, LoadedPage>,
@@ -180,6 +250,7 @@ impl MemoryPageLoader {
                 origin,
                 html: html.into(),
                 stylesheets: Vec::new(),
+                scripts: HashMap::new(),
             },
         );
         self

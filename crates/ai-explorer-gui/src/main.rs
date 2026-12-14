@@ -4,8 +4,8 @@ mod script;
 mod worker;
 
 use ai_runtime::{
-    AgentAction, AuditDecision, AutofillExecutionReport, ComparisonReport, LocalVault,
-    RuntimeConfig,
+    AgentAction, AuditDecision, AutofillExecutionReport, ComparisonReport, JsConsoleLevel,
+    LocalVault, RuntimeConfig,
 };
 use canvas::{CanvasInteraction, FocusedInputState, render_canvas};
 use copilot::LlmSettings;
@@ -30,6 +30,7 @@ enum MainView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
     Copilot,
+    Console,
     Compare,
     Vault,
     Policy,
@@ -48,6 +49,7 @@ const LABEL_DEMOS_MENU: &str = "Demos v";
 const LABEL_DEMO_SCENARIO_1: &str = "[1] Escenario 1: Comparar 4 Tiendas (READ_ONLY)";
 const LABEL_DEMO_SCENARIO_2: &str = "[2] Escenario 2: Burocracia + Bóveda Local (No Submit)";
 const LABEL_DEMO_SCENARIO_3: &str = "[3] Escenario 3: Clean Reader (Basura + Injections)";
+const LABEL_DEMO_SCENARIO_4: &str = "[4] Escenario 4: App Interactiva JS + Sandbox";
 const LABEL_OPEN_COMPARE_FULL: &str = "Abrir vista comparativa completa ->";
 const LABEL_BACK_TO_BROWSER: &str = "<- Volver al navegador";
 const LABEL_RUN_COMPARE: &str = "> Comparar ahora (READ_ONLY)";
@@ -176,6 +178,7 @@ struct AiExplorerApp {
     selection_focus: SelectionFocusState,
     node_filter: String,
     copilot_input: String,
+    console_input: String,
     chat_history: Vec<ChatMessage>,
     llm_settings: LlmSettings,
     svg_export_path: String,
@@ -227,6 +230,7 @@ impl AiExplorerApp {
             selection_focus: SelectionFocusState::default(),
             node_filter: String::new(),
             copilot_input: String::new(),
+            console_input: String::new(),
             chat_history: vec![ChatMessage {
                 sender: "Copilot".to_string(),
                 text: "AI Explorer ready! Try 'summarize', 'audit', 'find <text>', 'scroll down', or click directly on Set-of-Marks #id badges.".to_string(),
@@ -380,6 +384,70 @@ impl AiExplorerApp {
                     }
                     runner.push_log("set_view", &cur_url, tex_count, fail_count, view);
                 }
+                GuiScriptStep::SetTab { tab } => {
+                    self.show_sidebar = true;
+                    match tab.as_str() {
+                        "console" => self.active_tab = SidebarTab::Console,
+                        "compare" => self.active_tab = SidebarTab::Compare,
+                        "vault" => self.active_tab = SidebarTab::Vault,
+                        "policy" => self.active_tab = SidebarTab::Policy,
+                        "nodes" => self.active_tab = SidebarTab::Nodes,
+                        "audit" => self.active_tab = SidebarTab::Audit,
+                        _ => self.active_tab = SidebarTab::Copilot,
+                    }
+                    runner.push_log("set_tab", &cur_url, tex_count, fail_count, tab);
+                }
+                GuiScriptStep::ClickLabel { label } => {
+                    let needle = label.to_ascii_lowercase();
+                    let target_id = self.snapshot.as_ref().and_then(|snap| {
+                        // Buscar botón/enlace cuyo propio texto o texto de un hijo directo coincida con `needle`
+                        let direct = snap.observation.nodes.iter().find(|n| {
+                            n.actions.contains(ActionCapabilities::CLICK)
+                                && n.text
+                                    .as_deref()
+                                    .is_some_and(|t| t.to_ascii_lowercase().contains(&needle))
+                        });
+                        if let Some(node) = direct {
+                            return Some(node.id);
+                        }
+                        snap.observation.nodes.iter().find_map(|child| {
+                            let matches_txt = child
+                                .text
+                                .as_deref()
+                                .is_some_and(|t| t.to_ascii_lowercase().contains(&needle));
+                            if !matches_txt {
+                                return None;
+                            }
+                            let mut cur = child.parent;
+                            while let Some(pid) = cur {
+                                let parent = snap.observation.nodes.iter().find(|n| n.id == pid)?;
+                                if parent.actions.contains(ActionCapabilities::CLICK) {
+                                    return Some(parent.id);
+                                }
+                                cur = parent.parent;
+                            }
+                            None
+                        })
+                    });
+                    if let Some(node_id) = target_id {
+                        self.send(AppCommand::Execute(AgentAction::Click { node_id }));
+                        runner.push_log(
+                            "click_label",
+                            &cur_url,
+                            tex_count,
+                            fail_count,
+                            format!("clicked #{}: {label}", node_id.0),
+                        );
+                    } else {
+                        runner.push_log(
+                            "click_label",
+                            &cur_url,
+                            tex_count,
+                            fail_count,
+                            format!("not found: {label}"),
+                        );
+                    }
+                }
                 GuiScriptStep::RunCompare { targets } => {
                     self.main_view = MainView::Compare;
                     self.active_tab = SidebarTab::Compare;
@@ -458,6 +526,16 @@ impl AiExplorerApp {
                                 .as_ref()
                                 .and_then(|r| r.agent_submit_denial.as_ref())
                                 .map(|d| format!("{d:?}")),
+                            js_console_entries: self
+                                .snapshot
+                                .as_ref()
+                                .map_or(0, |s| s.js_console.len()),
+                            js_blocked_network: self.snapshot.as_ref().map_or(0, |s| {
+                                s.js_console
+                                    .iter()
+                                    .filter(|e| e.level == JsConsoleLevel::PolicyBlocked)
+                                    .count()
+                            }),
                             steps: runner.logs.clone(),
                         };
                         if let Ok(json) = serde_json::to_string_pretty(&report) {
@@ -601,6 +679,16 @@ impl AiExplorerApp {
                         self.send(AppCommand::Navigate(target));
                         ui.close_menu();
                     }
+                    if ui.button(LABEL_DEMO_SCENARIO_4).clicked() {
+                        let target = "tests/fixtures/js_interactive_app.html".to_string();
+                        self.main_view = MainView::Browser;
+                        self.address_bar = target.clone();
+                        self.show_sidebar = true;
+                        self.active_tab = SidebarTab::Console;
+                        self.clear_selection_and_focus();
+                        self.send(AppCommand::Navigate(target));
+                        ui.close_menu();
+                    }
                     ui.separator();
                     for (label, target) in [
                         ("Styled Web Showcase", "tests/fixtures/styled_showcase.html"),
@@ -624,7 +712,7 @@ impl AiExplorerApp {
                 });
 
                 let dark_mode = ui.visuals().dark_mode;
-                let addr_width = (ui.available_width() - 420.0).max(130.0);
+                let addr_width = (ui.available_width() - 475.0).max(120.0);
                 let resp = ui.add_sized(
                     vec2(addr_width, 24.0),
                     egui::TextEdit::singleline(&mut self.address_bar)
@@ -670,8 +758,27 @@ impl AiExplorerApp {
                     };
                 }
 
-                if let Some(snap) = &self.snapshot {
-                    let mut render_opts = snap.render_options;
+                if let Some((mut next_cfg, mut render_opts)) = self
+                    .snapshot
+                    .as_ref()
+                    .map(|s| (s.config.clone(), s.render_options))
+                {
+                    let js_on = next_cfg.js.enabled;
+                    let js_label = if js_on {
+                        RichText::new("JS ON").color(theme_emerald(dark_mode))
+                    } else {
+                        RichText::new("JS OFF").color(ui.visuals().weak_text_color())
+                    };
+                    if ui
+                        .selectable_label(js_on, js_label)
+                        .on_hover_text("Toggle sandboxed JavaScript engine (Boa pure Rust) and reload page")
+                        .clicked()
+                    {
+                        next_cfg.js.enabled = !next_cfg.js.enabled;
+                        self.clear_selection_and_focus();
+                        self.send(AppCommand::UpdateConfig(next_cfg));
+                    }
+
                     let reader_label = if render_opts.reader_mode {
                         RichText::new("Reader ON").color(theme_emerald(dark_mode))
                     } else {
@@ -769,6 +876,7 @@ impl AiExplorerApp {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.active_tab, SidebarTab::Copilot, "Copilot");
+                    ui.selectable_value(&mut self.active_tab, SidebarTab::Console, "Console");
                     ui.selectable_value(&mut self.active_tab, SidebarTab::Compare, "Compare");
                     ui.selectable_value(&mut self.active_tab, SidebarTab::Vault, "Vault");
                     ui.selectable_value(&mut self.active_tab, SidebarTab::Policy, "Policy");
@@ -779,6 +887,7 @@ impl AiExplorerApp {
 
                 match self.active_tab {
                     SidebarTab::Copilot => self.render_copilot_tab(ui),
+                    SidebarTab::Console => self.render_console_tab(ui),
                     SidebarTab::Compare => self.render_compare_tab(ui),
                     SidebarTab::Vault => self.render_vault_tab(ui),
                     SidebarTab::Policy => self.render_policy_tab(ui),
@@ -855,6 +964,81 @@ impl AiExplorerApp {
         });
     }
 
+    fn render_console_tab(&mut self, ui: &mut egui::Ui) {
+        let dark_mode = ui.visuals().dark_mode;
+        let Some(snap) = self.snapshot.clone() else {
+            ui.label("Loading page…");
+            return;
+        };
+
+        ui.horizontal_wrapped(|ui| {
+            let js_badge = if snap.config.js.enabled {
+                RichText::new("JS: ON (Boa Sandbox)")
+                    .strong()
+                    .color(theme_emerald(dark_mode))
+            } else {
+                RichText::new("JS: OFF")
+                    .strong()
+                    .color(theme_red(dark_mode))
+            };
+            ui.label(js_badge);
+            ui.separator();
+            let net_badge = if snap.config.js.enabled && snap.config.js.allow_network_fetch {
+                RichText::new("Net: Same-Origin").color(theme_blue(dark_mode))
+            } else {
+                RichText::new("Net: BLOCKED").color(shipping_warning_color(dark_mode))
+            };
+            ui.label(net_badge);
+        });
+        ui.separator();
+
+        let log_height = (ui.available_height() - 56.0).max(120.0);
+        ScrollArea::vertical()
+            .id_salt("js_console_scroll")
+            .max_height(log_height)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                if snap.js_console.is_empty() {
+                    ui.label(
+                        RichText::new("No console messages yet.")
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    );
+                }
+                for entry in &snap.js_console {
+                    let (tag, color) = match entry.level {
+                        JsConsoleLevel::Log => ("[LOG]", ui.visuals().strong_text_color()),
+                        JsConsoleLevel::Info => ("[INFO]", theme_blue(dark_mode)),
+                        JsConsoleLevel::Warn => ("[WARN]", shipping_warning_color(dark_mode)),
+                        JsConsoleLevel::Error => ("[ERR]", theme_red(dark_mode)),
+                        JsConsoleLevel::PolicyBlocked => ("[BLOCKED]", theme_red(dark_mode)),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(tag).strong().monospace().color(color));
+                        ui.label(RichText::new(&entry.message).monospace().small());
+                    });
+                }
+            });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 62.0).max(120.0);
+            let resp = ui.add_sized(
+                vec2(input_w, 24.0),
+                egui::TextEdit::singleline(&mut self.console_input)
+                    .hint_text("Eval JS (e.g. document.title)…"),
+            );
+            let run_now = (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || ui.button("Eval").clicked();
+            if run_now {
+                let code = std::mem::take(&mut self.console_input);
+                if !code.trim().is_empty() {
+                    self.send(AppCommand::EvalJsConsole(code));
+                }
+            }
+        });
+    }
+
     fn render_policy_tab(&mut self, ui: &mut egui::Ui) {
         let Some(snap) = self.snapshot.clone() else {
             ui.label("Loading page…");
@@ -926,6 +1110,18 @@ impl AiExplorerApp {
             .changed();
         cfg_changed |= ui
             .checkbox(&mut cfg.same_origin_only, "Same-Origin Navigation Only")
+            .changed();
+
+        ui.separator();
+        ui.heading("JavaScript Sandbox (Boa Pure Rust)");
+        cfg_changed |= ui
+            .checkbox(&mut cfg.js.enabled, "Enable JavaScript (reloads page)")
+            .changed();
+        cfg_changed |= ui
+            .checkbox(
+                &mut cfg.js.allow_network_fetch,
+                "Allow Same-Origin JS fetch() / XHR",
+            )
             .changed();
 
         if cfg_changed {
@@ -1712,6 +1908,7 @@ mod tests {
             LABEL_DEMO_SCENARIO_1.to_string(),
             LABEL_DEMO_SCENARIO_2.to_string(),
             LABEL_DEMO_SCENARIO_3.to_string(),
+            LABEL_DEMO_SCENARIO_4.to_string(),
             LABEL_OPEN_COMPARE_FULL.to_string(),
             LABEL_BACK_TO_BROWSER.to_string(),
             LABEL_RUN_COMPARE.to_string(),

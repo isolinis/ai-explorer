@@ -1,6 +1,6 @@
 use ai_runtime::{
-    ActionOutcome, AgentAction, AgentObservation, AgentSession, DefaultPageLoader, RuntimeConfig,
-    compare_targets, format_comparison_table, tool_definitions_for_policy,
+    ActionOutcome, AgentAction, AgentObservation, AgentSession, DefaultPageLoader, JsPolicy,
+    RuntimeConfig, compare_targets, format_comparison_table, tool_definitions_for_policy,
 };
 use anyhow::{Result, anyhow, bail};
 use engine_layout::Viewport;
@@ -32,6 +32,9 @@ struct CliConfig {
     reader_mode: bool,
     compare_mode: bool,
     compare_targets: Vec<String>,
+    no_js: bool,
+    js_no_network: bool,
+    print_console: bool,
     show_help: bool,
 }
 
@@ -59,6 +62,9 @@ OPTIONS:
       --security-overlay     Show dashed diagnostic boxes for blocked nodes in renders
       --reader               Reconstruct clean verified Reader view (strip cookies/ads/injections)
       --compare <T1> <T2>... Compare multiple URLs/fixtures in parallel READ_ONLY semantic mode
+      --no-js                Disable sandboxed JavaScript execution
+      --js-no-network        Block JS fetch()/XHR even for same-origin requests
+      --print-console        Print JavaScript console and security block log after load
 
 REPL COMMANDS:
   observe | click <id> | type <id> <text> | submit <id> | scroll <dx> <dy>
@@ -89,6 +95,14 @@ impl CliConfig {
             permitted_actions |= ActionCapabilities::SUBMIT;
         }
 
+        let js = if self.no_js {
+            JsPolicy::disabled()
+        } else if self.js_no_network {
+            JsPolicy::no_network()
+        } else {
+            JsPolicy::sandboxed_default()
+        };
+
         RuntimeConfig {
             policy: AgentSecurityPolicy {
                 min_trust_level: TrustLevel::WebContent,
@@ -99,6 +113,7 @@ impl CliConfig {
             same_origin_only: self.same_origin_only,
             allowed_origins: None,
             max_actions: None,
+            js,
         }
     }
 }
@@ -142,6 +157,9 @@ where
     let mut reader_mode = false;
     let mut compare_mode = false;
     let mut compare_targets = Vec::new();
+    let mut no_js = false;
+    let mut js_no_network = false;
+    let mut print_console = false;
     let mut show_help = false;
     let mut target = None;
 
@@ -162,6 +180,9 @@ where
             "--security-overlay" => security_overlay = true,
             "--reader" => reader_mode = true,
             "--compare" => compare_mode = true,
+            "--no-js" => no_js = true,
+            "--js-no-network" => js_no_network = true,
+            "--print-console" => print_console = true,
             "--viewport" => {
                 let raw = iter
                     .next()
@@ -218,6 +239,9 @@ where
         reader_mode,
         compare_mode,
         compare_targets,
+        no_js,
+        js_no_network,
+        print_console,
         show_help,
     })
 }
@@ -534,6 +558,13 @@ async fn main() -> Result<()> {
 
     let mut session =
         AgentSession::open(&config.target, &loader, config.viewport, runtime_config).await?;
+
+    if config.print_console {
+        println!("=== JS Console ({} entries) ===", session.js_console().len());
+        for entry in session.js_console() {
+            println!("[{:?}] ({}) {}", entry.level, entry.source, entry.message);
+        }
+    }
 
     if let Some(actions_path) = &config.actions_file {
         let raw = fs::read_to_string(actions_path)

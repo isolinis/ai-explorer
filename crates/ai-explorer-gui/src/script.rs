@@ -24,6 +24,12 @@ pub enum GuiScriptStep {
     SetView {
         view: String,
     },
+    SetTab {
+        tab: String,
+    },
+    ClickLabel {
+        label: String,
+    },
     RunCompare {
         targets: Vec<String>,
     },
@@ -62,6 +68,8 @@ pub struct QaRunReport {
     pub autofill_filled: Option<usize>,
     pub autofill_redacted: Option<usize>,
     pub autofill_agent_submit_denial: Option<String>,
+    pub js_console_entries: usize,
+    pub js_blocked_network: usize,
     pub steps: Vec<QaStepLog>,
 }
 

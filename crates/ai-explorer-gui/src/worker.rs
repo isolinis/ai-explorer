@@ -1,8 +1,8 @@
 use crate::copilot::{LlmSettings, interpret_prompt, run_llm_turn};
 use ai_runtime::{
     ActionOutcome, AgentAction, AgentObservation, AgentSession, AuditEntry,
-    AutofillExecutionReport, ComparisonReport, DefaultPageLoader, LocalVault, RuntimeConfig,
-    ToolDefinition, ToolInvocation, compare_targets, probe_read_only_buy_block,
+    AutofillExecutionReport, ComparisonReport, DefaultPageLoader, JsConsoleEntry, LocalVault,
+    RuntimeConfig, ToolDefinition, ToolInvocation, compare_targets, probe_read_only_buy_block,
 };
 use semantic_dom::SemanticNodeId;
 use base64::Engine;
@@ -38,6 +38,7 @@ pub struct UiSnapshot {
     pub observation: AgentObservation,
     pub display_list: DisplayList,
     pub audit_log: Vec<AuditEntry>,
+    pub js_console: Vec<JsConsoleEntry>,
     pub tool_definitions: Vec<ToolDefinition>,
     pub config: RuntimeConfig,
     pub render_options: RenderOptions,
@@ -62,6 +63,7 @@ pub enum AppCommand {
     },
     HumanSubmitFromInput(SemanticNodeId),
     HumanSubmit(SemanticNodeId),
+    EvalJsConsole(String),
     CopilotPrompt {
         prompt: String,
         llm: Option<LlmSettings>,
@@ -234,11 +236,39 @@ async fn worker_loop(
                 Err(err) => send(AppEvent::Error(format!("Action error: {err}"))),
             },
             AppCommand::UpdateConfig(next_cfg) => {
+                let js_toggled = session.config().js.enabled != next_cfg.js.enabled;
                 session.set_config(next_cfg);
-                send(AppEvent::Snapshot(Box::new(make_snapshot(
-                    &session,
-                    render_options,
-                ))));
+                if js_toggled {
+                    let mode_lbl = if session.config().js.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    };
+                    match session.reload(&loader).await {
+                        Ok(()) => {
+                            requested_images.clear();
+                            let snap = make_snapshot(&session, render_options);
+                            spawn_image_fetches(&snap, &mut requested_images, &evt_tx, &ctx);
+                            send(AppEvent::Snapshot(Box::new(snap)));
+                            send(AppEvent::Status(format!(
+                                "JavaScript {mode_lbl} — reloaded {}",
+                                session.url()
+                            )));
+                        }
+                        Err(err) => {
+                            send(AppEvent::Snapshot(Box::new(make_snapshot(
+                                &session,
+                                render_options,
+                            ))));
+                            send(AppEvent::Error(format!("JS reload error: {err}")));
+                        }
+                    }
+                } else {
+                    send(AppEvent::Snapshot(Box::new(make_snapshot(
+                        &session,
+                        render_options,
+                    ))));
+                }
             }
             AppCommand::UpdateRenderOptions(next_opts) => {
                 render_options = next_opts;
@@ -365,6 +395,24 @@ async fn worker_loop(
                 }
                 Err(err) => send(AppEvent::Error(format!("Human submit error: {err}"))),
             },
+            AppCommand::EvalJsConsole(code) => {
+                match session.eval_js_console(&code) {
+                    Ok(result) => {
+                        send(AppEvent::Snapshot(Box::new(make_snapshot(
+                            &session,
+                            render_options,
+                        ))));
+                        send(AppEvent::Status(format!("JS => {result}")));
+                    }
+                    Err(err) => {
+                        send(AppEvent::Snapshot(Box::new(make_snapshot(
+                            &session,
+                            render_options,
+                        ))));
+                        send(AppEvent::Error(format!("JS error: {err}")));
+                    }
+                }
+            }
             AppCommand::CopilotPrompt { prompt, llm } => {
                 if let Some(settings) = llm
                     && settings.enabled
@@ -709,6 +757,7 @@ fn make_snapshot(session: &AgentSession, render_options: RenderOptions) -> UiSna
         observation,
         display_list,
         audit_log: session.audit_log().to_vec(),
+        js_console: session.js_console().to_vec(),
         tool_definitions: session.tool_definitions(),
         config: session.config().clone(),
         render_options,
