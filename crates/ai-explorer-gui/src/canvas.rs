@@ -2,6 +2,7 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind,
     TextureHandle, Vec2, pos2, vec2,
 };
+use engine_layout::LayoutRect;
 use engine_render::{Color, DisplayCommand, DisplayList, RenderNodeStatus, RenderedNodeMeta};
 use semantic_dom::SemanticNodeId;
 use std::collections::HashMap;
@@ -176,13 +177,11 @@ pub fn render_canvas(
         }
     }
 
-    // Resaltar nodo seleccionado
-    if let Some(sel_id) = selected_node
-        && let Some(meta) = display_list.nodes.iter().find(|n| n.node_id == sel_id)
-    {
+    // Resaltar nodo seleccionado (solo si existe en el DisplayList actual y está Allowed)
+    if let Some(sel_rect) = selection_rect_for_node(display_list, selected_node) {
         let r = Rect::from_min_size(
-            origin + vec2(meta.viewport_rect.x, meta.viewport_rect.y),
-            vec2(meta.viewport_rect.width, meta.viewport_rect.height),
+            origin + vec2(sel_rect.x, sel_rect.y),
+            vec2(sel_rect.width, sel_rect.height),
         );
         clip_painter.rect_stroke(
             r,
@@ -327,6 +326,20 @@ pub fn render_canvas(
     }
 
     interactions
+}
+
+/// Devuelve el rectángulo de selección solo si `selected_node` existe en `display_list.nodes`
+/// y su estado es `RenderNodeStatus::Allowed`. Evita resaltar IDs obsoletos o nodos bloqueados.
+pub fn selection_rect_for_node(
+    display_list: &DisplayList,
+    selected_node: Option<SemanticNodeId>,
+) -> Option<LayoutRect> {
+    let sel_id = selected_node?;
+    display_list
+        .nodes
+        .iter()
+        .find(|n| n.node_id == sel_id && n.status == RenderNodeStatus::Allowed)
+        .map(|n| n.viewport_rect)
 }
 
 /// Resuelve el nodo superior bajo `(x, y)` priorizando elementos interactivos y bloques de seguridad.
@@ -502,5 +515,54 @@ mod tests {
         assert_eq!(outer.node_id, SemanticNodeId(1));
 
         assert!(hit_test_node(&dl, 950.0, 50.0).is_none());
+    }
+
+    #[test]
+    fn selection_rect_for_node_allows_only_existing_allowed_nodes() {
+        let allowed_rect = LayoutRect {
+            x: 20.0,
+            y: 40.0,
+            width: 120.0,
+            height: 32.0,
+        };
+        let blocked_rect = LayoutRect {
+            x: 10.0,
+            y: 100.0,
+            width: 200.0,
+            height: 24.0,
+        };
+        let dl = DisplayList {
+            viewport: Viewport::default(),
+            page_background: Color::rgb(255, 255, 255),
+            commands: Vec::new(),
+            nodes: vec![
+                meta(11, "TextInput", allowed_rect, true, RenderNodeStatus::Allowed),
+                meta(
+                    12,
+                    "Text",
+                    blocked_rect,
+                    false,
+                    RenderNodeStatus::BlockedUntrusted,
+                ),
+                meta(
+                    13,
+                    "Container",
+                    blocked_rect,
+                    false,
+                    RenderNodeStatus::BlockedHidden,
+                ),
+            ],
+            allowed_count: 1,
+            blocked_count: 2,
+        };
+
+        assert_eq!(selection_rect_for_node(&dl, None), None);
+        assert_eq!(selection_rect_for_node(&dl, Some(SemanticNodeId(999))), None);
+        assert_eq!(selection_rect_for_node(&dl, Some(SemanticNodeId(12))), None);
+        assert_eq!(selection_rect_for_node(&dl, Some(SemanticNodeId(13))), None);
+        assert_eq!(
+            selection_rect_for_node(&dl, Some(SemanticNodeId(11))),
+            Some(allowed_rect)
+        );
     }
 }

@@ -42,6 +42,39 @@ struct ChatMessage {
     text: String,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct SelectionFocusState {
+    selected_node: Option<SemanticNodeId>,
+    focused_input: Option<SemanticNodeId>,
+    focused_input_text: String,
+    focused_input_is_password: bool,
+    focused_input_just_focused: bool,
+    input_draft: String,
+}
+
+impl SelectionFocusState {
+    fn clear(&mut self) {
+        self.selected_node = None;
+        self.clear_focus();
+        self.input_draft.clear();
+    }
+
+    fn clear_focus(&mut self) {
+        self.focused_input = None;
+        self.focused_input_text.clear();
+        self.focused_input_is_password = false;
+        self.focused_input_just_focused = false;
+    }
+
+    fn on_snapshot_url(&mut self, prev_url: Option<&str>, next_url: &str) -> bool {
+        let url_changed = prev_url.is_some_and(|prev| prev != next_url);
+        if url_changed {
+            self.clear();
+        }
+        url_changed
+    }
+}
+
 struct AiExplorerApp {
     cmd_tx: UnboundedSender<AppCommand>,
     evt_rx: Receiver<AppEvent>,
@@ -52,12 +85,7 @@ struct AiExplorerApp {
     show_sidebar: bool,
     main_view: MainView,
     active_tab: SidebarTab,
-    selected_node: Option<SemanticNodeId>,
-    focused_input: Option<SemanticNodeId>,
-    focused_input_text: String,
-    focused_input_is_password: bool,
-    focused_input_just_focused: bool,
-    input_draft: String,
+    selection_focus: SelectionFocusState,
     node_filter: String,
     copilot_input: String,
     chat_history: Vec<ChatMessage>,
@@ -108,12 +136,7 @@ impl AiExplorerApp {
             show_sidebar: true,
             main_view: MainView::Browser,
             active_tab: SidebarTab::Copilot,
-            selected_node: None,
-            focused_input: None,
-            focused_input_text: String::new(),
-            focused_input_is_password: false,
-            focused_input_just_focused: false,
-            input_draft: String::new(),
+            selection_focus: SelectionFocusState::default(),
             node_filter: String::new(),
             copilot_input: String::new(),
             chat_history: vec![ChatMessage {
@@ -141,6 +164,10 @@ impl AiExplorerApp {
         }
     }
 
+    fn clear_selection_and_focus(&mut self) {
+        self.selection_focus.clear();
+    }
+
     fn tick_gui_script(&mut self, ctx: &egui::Context) {
         let Some(mut runner) = self.script_runner.take() else {
             return;
@@ -165,7 +192,7 @@ impl AiExplorerApp {
                 GuiScriptStep::Navigate { target } => {
                     self.main_view = MainView::Browser;
                     self.address_bar = target.clone();
-                    self.focused_input = None;
+                    self.clear_selection_and_focus();
                     self.send(AppCommand::Navigate(target.clone()));
                     runner.push_log("navigate", &cur_url, tex_count, fail_count, target);
                 }
@@ -185,11 +212,11 @@ impl AiExplorerApp {
                             .map(|n| n.id)
                     });
                     if let Some(node_id) = found_input {
-                        self.selected_node = Some(node_id);
-                        self.focused_input = Some(node_id);
-                        self.focused_input_text = text.clone();
-                        self.focused_input_is_password = false;
-                        self.focused_input_just_focused = true;
+                        self.selection_focus.selected_node = Some(node_id);
+                        self.selection_focus.focused_input = Some(node_id);
+                        self.selection_focus.focused_input_text = text.clone();
+                        self.selection_focus.focused_input_is_password = false;
+                        self.selection_focus.focused_input_just_focused = true;
                         self.send(AppCommand::HumanType {
                             node_id,
                             text: text.clone(),
@@ -212,7 +239,8 @@ impl AiExplorerApp {
                     }
                 }
                 GuiScriptStep::PressEnter => {
-                    if let Some(node_id) = self.focused_input.take() {
+                    if let Some(node_id) = self.selection_focus.focused_input {
+                        self.clear_selection_and_focus();
                         self.send(AppCommand::HumanSubmitFromInput(node_id));
                         runner.push_log(
                             "press_enter",
@@ -364,14 +392,10 @@ impl AiExplorerApp {
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
                 AppEvent::Snapshot(snap) => {
-                    let url_changed = self
-                        .snapshot
-                        .as_ref()
-                        .is_some_and(|prev| prev.url != snap.url);
-                    if url_changed {
-                        self.focused_input = None;
-                        self.focused_input_text.clear();
-                    }
+                    self.selection_focus.on_snapshot_url(
+                        self.snapshot.as_ref().map(|prev| prev.url.as_str()),
+                        &snap.url,
+                    );
                     self.address_bar = snap.url.clone();
                     self.snapshot = Some(*snap);
                 }
@@ -446,10 +470,12 @@ impl AiExplorerApp {
             ui.horizontal(|ui| {
                 if ui.button("←").on_hover_text("Back").clicked() {
                     self.main_view = MainView::Browser;
+                    self.clear_selection_and_focus();
                     self.send(AppCommand::Back);
                 }
                 if ui.button("⟳").on_hover_text("Reload").clicked() {
                     self.main_view = MainView::Browser;
+                    self.clear_selection_and_focus();
                     self.send(AppCommand::Reload);
                 }
 
@@ -481,6 +507,7 @@ impl AiExplorerApp {
                         self.show_sidebar = true;
                         self.active_tab = SidebarTab::Vault;
                         self.last_autofill_report = None;
+                        self.clear_selection_and_focus();
                         self.send(AppCommand::Navigate(target));
                         ui.close_menu();
                     }
@@ -491,6 +518,7 @@ impl AiExplorerApp {
                         let target = "tests/fixtures/noisy_review_attack.html".to_string();
                         self.main_view = MainView::Browser;
                         self.address_bar = target.clone();
+                        self.clear_selection_and_focus();
                         self.send(AppCommand::Navigate(target));
                         ui.close_menu();
                     }
@@ -509,6 +537,7 @@ impl AiExplorerApp {
                         if ui.button(label).clicked() {
                             self.main_view = MainView::Browser;
                             self.address_bar = target.to_string();
+                            self.clear_selection_and_focus();
                             self.send(AppCommand::Navigate(target.to_string()));
                             ui.close_menu();
                         }
@@ -526,6 +555,7 @@ impl AiExplorerApp {
                     let target = self.address_bar.trim().to_string();
                     if !target.is_empty() {
                         self.main_view = MainView::Browser;
+                        self.clear_selection_and_focus();
                         self.send(AppCommand::Navigate(target));
                     }
                 }
@@ -850,13 +880,13 @@ impl AiExplorerApp {
             ui.text_edit_singleline(&mut self.node_filter);
         });
 
-        if let Some(sel_id) = self.selected_node {
+        if let Some(sel_id) = self.selection_focus.selected_node {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(format!("Input #{}:", sel_id.0));
-                ui.text_edit_singleline(&mut self.input_draft);
+                ui.text_edit_singleline(&mut self.selection_focus.input_draft);
                 if ui.button("Type").clicked() {
-                    let text = std::mem::take(&mut self.input_draft);
+                    let text = std::mem::take(&mut self.selection_focus.input_draft);
                     self.send(AppCommand::Execute(AgentAction::TypeText {
                         node_id: sel_id,
                         text,
@@ -881,12 +911,12 @@ impl AiExplorerApp {
                 }
 
                 ui.horizontal(|ui| {
-                    let is_selected = self.selected_node == Some(node.id);
+                    let is_selected = self.selection_focus.selected_node == Some(node.id);
                     if ui
                         .selectable_label(is_selected, format!("#{} {role_str}", node.id.0))
                         .clicked()
                     {
-                        self.selected_node = Some(node.id);
+                        self.selection_focus.selected_node = Some(node.id);
                     }
                     if node.actions.contains(ActionCapabilities::CLICK)
                         && ui.small_button("Click").clicked()
@@ -1231,6 +1261,7 @@ impl AiExplorerApp {
                 if let Some(target) = open_target {
                     self.main_view = MainView::Browser;
                     self.address_bar = target.clone();
+                    self.clear_selection_and_focus();
                     self.send(AppCommand::Navigate(target));
                 }
                 if let Some(target) = probe_target {
@@ -1339,15 +1370,15 @@ impl eframe::App for AiExplorerApp {
 
             if let Some(snap) = self.snapshot.clone() {
                 let mut focus_state = FocusedInputState {
-                    node_id: self.focused_input,
-                    text: &mut self.focused_input_text,
-                    is_password: self.focused_input_is_password,
-                    just_focused: &mut self.focused_input_just_focused,
+                    node_id: self.selection_focus.focused_input,
+                    text: &mut self.selection_focus.focused_input_text,
+                    is_password: self.selection_focus.focused_input_is_password,
+                    just_focused: &mut self.selection_focus.focused_input_just_focused,
                 };
                 let interactions = render_canvas(
                     ui,
                     &snap.display_list,
-                    self.selected_node,
+                    self.selection_focus.selected_node,
                     &mut focus_state,
                     &self.textures,
                     &self.failed_images,
@@ -1355,11 +1386,11 @@ impl eframe::App for AiExplorerApp {
                 for interaction in interactions {
                     match interaction {
                         CanvasInteraction::ClickNode(node_id) => {
-                            self.selected_node = Some(node_id);
+                            self.selection_focus.selected_node = Some(node_id);
                             self.send(AppCommand::Execute(AgentAction::Click { node_id }));
                         }
                         CanvasInteraction::SelectInput(node_id) => {
-                            self.selected_node = Some(node_id);
+                            self.selection_focus.selected_node = Some(node_id);
                             let (initial_val, is_pass, is_select) = snap
                                 .observation
                                 .nodes
@@ -1378,10 +1409,10 @@ impl eframe::App for AiExplorerApp {
                                 .unwrap_or((String::new(), false, false));
 
                             if !is_select {
-                                self.focused_input = Some(node_id);
-                                self.focused_input_text = initial_val;
-                                self.focused_input_is_password = is_pass;
-                                self.focused_input_just_focused = true;
+                                self.selection_focus.focused_input = Some(node_id);
+                                self.selection_focus.focused_input_text = initial_val;
+                                self.selection_focus.focused_input_is_password = is_pass;
+                                self.selection_focus.focused_input_just_focused = true;
                                 self.status_line = format!(
                                     "Campo #{} enfocado — escribe directamente con tu teclado y pulsa Enter",
                                     node_id.0
@@ -1392,11 +1423,11 @@ impl eframe::App for AiExplorerApp {
                             self.send(AppCommand::HumanType { node_id, text });
                         }
                         CanvasInteraction::HumanSubmitFromInput(node_id) => {
-                            self.focused_input = None;
+                            self.selection_focus.clear_focus();
                             self.send(AppCommand::HumanSubmitFromInput(node_id));
                         }
                         CanvasInteraction::BlurInput => {
-                            self.focused_input = None;
+                            self.selection_focus.clear_focus();
                         }
                         CanvasInteraction::Scroll { delta_x, delta_y } => {
                             self.send(AppCommand::Execute(AgentAction::Scroll {
@@ -1467,4 +1498,76 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(AiExplorerApp::new(cc, initial_target, script_runner)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_selection_focus() -> SelectionFocusState {
+        SelectionFocusState {
+            selected_node: Some(SemanticNodeId(33)),
+            focused_input: Some(SemanticNodeId(33)),
+            focused_input_text: "rust programming".to_string(),
+            focused_input_is_password: true,
+            focused_input_just_focused: true,
+            input_draft: "draft".to_string(),
+        }
+    }
+
+    #[test]
+    fn url_change_clears_selection_focus_and_draft() {
+        let mut state = active_selection_focus();
+
+        let changed = state.on_snapshot_url(
+            Some("https://www.google.com/"),
+            "https://news.ycombinator.com/",
+        );
+
+        assert!(changed);
+        assert_eq!(state, SelectionFocusState::default());
+    }
+
+    #[test]
+    fn explicit_clear_resets_selection_focus_on_reload_or_navigation() {
+        let mut state = active_selection_focus();
+
+        state.clear();
+
+        assert_eq!(state.selected_node, None);
+        assert_eq!(state.focused_input, None);
+        assert!(state.focused_input_text.is_empty());
+        assert!(!state.focused_input_is_password);
+        assert!(!state.focused_input_just_focused);
+        assert!(state.input_draft.is_empty());
+    }
+
+    #[test]
+    fn same_url_and_initial_snapshot_preserve_selection_and_focus() {
+        let mut state = active_selection_focus();
+        let expected = state.clone();
+
+        assert!(!state.on_snapshot_url(None, "https://www.google.com/"));
+        assert_eq!(state, expected);
+
+        assert!(!state.on_snapshot_url(
+            Some("https://www.google.com/"),
+            "https://www.google.com/",
+        ));
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn clear_focus_clears_input_fields_without_dropping_selected_node() {
+        let mut state = active_selection_focus();
+
+        state.clear_focus();
+
+        assert_eq!(state.selected_node, Some(SemanticNodeId(33)));
+        assert_eq!(state.focused_input, None);
+        assert!(state.focused_input_text.is_empty());
+        assert!(!state.focused_input_is_password);
+        assert!(!state.focused_input_just_focused);
+        assert_eq!(state.input_draft, "draft");
+    }
 }
