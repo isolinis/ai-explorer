@@ -530,7 +530,7 @@ fn walk_dom(
                         let value = if tag == "input" {
                             input_value.clone()
                         } else if tag == "select" {
-                            extract_select_display_value(child).map(|opt| format!("{opt} ▾"))
+                            extract_select_display_value(child).map(|opt| format!("{opt} v"))
                         } else {
                             None
                         };
@@ -1306,5 +1306,30 @@ mod tests {
         assert_eq!(cells[0].visual_style.colspan, 1);
         assert_eq!(cells[1].visual_style.width_percent, Some(50));
         assert_eq!(cells[1].visual_style.colspan, 2);
+    }
+
+    #[test]
+    fn select_renders_ascii_dropdown_indicator_without_unsupported_glyph() {
+        let html = r#"
+            <html>
+              <body>
+                <select name="hl">
+                  <option value="en">English</option>
+                  <option value="es" selected>Español (España)</option>
+                </select>
+              </body>
+            </html>
+        "#;
+
+        let graph = parse_html_to_semantic(html, "https://example.com").expect("parse");
+        let select_node = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(&n.role, SemanticRole::TextInput { input_type, .. } if input_type == "select"))
+            .expect("select node");
+
+        let val = select_node.value.as_deref().expect("select display value");
+        assert_eq!(val, "Español (España) v");
+        assert!(!val.contains('▾'));
     }
 }

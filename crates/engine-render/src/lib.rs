@@ -366,7 +366,7 @@ pub fn build_display_list(
                 };
 
                 let lines = if is_icon_link {
-                    vec!["⊞".to_string()]
+                    vec!["[+]".to_string()]
                 } else {
                     wrap_text_lines(raw_text, font_size, visible_rect.width, inset_x * 2.0)
                 };
@@ -1090,8 +1090,8 @@ mod tests {
             .collect();
 
         // <select> solo muestra la opción seleccionada y jamás vuelca las demás opciones
-        assert!(texts.contains(&"Español (España) ▾"));
-        assert!(!texts.iter().any(|t| *t == "Afrikaans" || *t == "العربية"));
+        assert!(texts.contains(&"Español (España) v"));
+        assert!(!texts.iter().any(|t| *t == "Afrikaans" || *t == "العربية" || t.contains('▾')));
 
         // Botón "Siguiente" sin cortar y a la derecha de "Crear cuenta" (row-reverse + flex-grow)
         let next_pos = dl
@@ -1193,5 +1193,32 @@ mod tests {
         assert!(stats.ads_or_affiliates >= 1);
         assert!(stats.seo_boilerplate >= 1);
         assert!(stats.verified_sources >= 2);
+    }
+
+    #[test]
+    fn icon_link_fallback_renders_ascii_plus_without_box_glyph() {
+        let html = r#"
+            <html>
+              <body>
+                <a href="/apps" aria-label="Aplicaciones de Google" style="display: inline-block; width: 32px; height: 32px;"><svg></svg></a>
+              </body>
+            </html>
+        "#;
+
+        let mut graph = parse_html_to_semantic(html, "https://example.com").expect("parse");
+        let layout = compute_layout(&mut graph, Viewport::new(800.0, 600.0)).expect("layout");
+        let dl = build_display_list(&graph, &layout, &strict_policy(), &RenderOptions::default());
+
+        let texts: Vec<&str> = dl
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DisplayCommand::DrawText { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+
+        assert!(texts.contains(&"[+]"), "expected [+] icon fallback, got {:?}", texts);
+        assert!(!texts.iter().any(|t| t.contains('⊞')));
     }
 }
