@@ -23,6 +23,8 @@ struct WalkContext<'a> {
     stylesheet: &'a Stylesheet,
     ancestors: Vec<ElementMatchInfo>,
     inherited: InheritedStyle,
+    root_font_size_px: Option<u16>,
+    parent_is_flex_row_list: bool,
     inherited_noise: NoiseFlags,
     labels_by_for: &'a HashMap<String, String>,
 }
@@ -225,6 +227,8 @@ pub fn parse_html_to_semantic_with_base(
         stylesheet: &stylesheet,
         ancestors: Vec::new(),
         inherited: InheritedStyle::default(),
+        root_font_size_px: None,
+        parent_is_flex_row_list: false,
         inherited_noise: NoiseFlags::empty(),
         labels_by_for: &labels_by_for,
     };
@@ -429,16 +433,24 @@ fn walk_dom(
                     classes: elem_classes,
                 };
 
+                let mut inherited_for_elem = ctx.inherited.clone();
+                if inherited_for_elem.root_font_size_px.is_none() {
+                    inherited_for_elem.root_font_size_px = ctx.root_font_size_px;
+                }
                 let computed = ctx.stylesheet.compute_style(
                     &ctx.ancestors,
                     &elem_info,
                     inline_style.as_deref(),
                     visibility,
-                    &ctx.inherited,
+                    &inherited_for_elem,
                 );
                 visibility = computed.visibility;
                 let mut layout_hints = computed.layout_hints;
                 let mut visual_style = computed.visual_style;
+                let next_root_font_size_px = computed
+                    .next_inherited
+                    .root_font_size_px
+                    .or(ctx.root_font_size_px);
 
                 // Aplicar atributos presentacionales HTML clásicos si CSS no los sobrescribió
                 if layout_hints.width_px.is_none()
@@ -493,7 +505,8 @@ fn walk_dom(
                     "br" => {
                         visual_style.is_line_break = true;
                     }
-                    "a" | "button" | "input" | "img" => {
+                    "a" | "button" | "input" | "img" | "span" | "b" | "strong" | "em" | "i"
+                    | "code" | "small" | "label" => {
                         if computed.explicit_display_inline.is_none() {
                             visual_style.is_inline = true;
                         }
@@ -525,7 +538,14 @@ fn walk_dom(
                         visual_style.font_bold = true;
                     }
                     "p" | "li" if visual_style.margin.bottom == 0 => {
-                        visual_style.margin.bottom = 6;
+                        let in_flex_row_list = tag == "li"
+                            && (ctx.parent_is_flex_row_list
+                                || graph
+                                    .get(parent_id)
+                                    .is_some_and(|p| p.visual_style.flex_row));
+                        if !in_flex_row_list {
+                            visual_style.margin.bottom = 6;
+                        }
                     }
                     _ => {}
                 }
@@ -563,6 +583,8 @@ fn walk_dom(
                         stylesheet: ctx.stylesheet,
                         ancestors: body_ancestors,
                         inherited: computed.next_inherited,
+                        root_font_size_px: next_root_font_size_px,
+                        parent_is_flex_row_list: false,
                         inherited_noise: elem_noise,
                         labels_by_for: ctx.labels_by_for,
                     };
@@ -592,6 +614,8 @@ fn walk_dom(
                 let mut next_ancestors = ctx.ancestors.clone();
                 next_ancestors.push(elem_info);
 
+                let is_flex_row_list =
+                    matches!(tag, "ul" | "ol") && visual_style.flex_row;
                 let next_ctx = if tag == "iframe" {
                     build_iframe_context(
                         ctx,
@@ -610,6 +634,8 @@ fn walk_dom(
                         stylesheet: ctx.stylesheet,
                         ancestors: next_ancestors,
                         inherited: computed.next_inherited,
+                        root_font_size_px: next_root_font_size_px,
+                        parent_is_flex_row_list: is_flex_row_list,
                         inherited_noise: elem_noise,
                         labels_by_for: ctx.labels_by_for,
                     }
@@ -898,6 +924,7 @@ fn build_iframe_context<'a>(
 
     if let Some((iframe_origin, parsed_url)) = resolved_origin {
         if iframe_origin == parent_ctx.doc_origin && parent_ctx.base_url.is_some() {
+            let root_font_size_px = inherited.root_font_size_px;
             return WalkContext {
                 doc_origin: parent_ctx.doc_origin,
                 base_url: Some(parsed_url),
@@ -907,11 +934,14 @@ fn build_iframe_context<'a>(
                 stylesheet: parent_ctx.stylesheet,
                 ancestors,
                 inherited,
+                root_font_size_px,
+                parent_is_flex_row_list: false,
                 inherited_noise,
                 labels_by_for: parent_ctx.labels_by_for,
             };
         }
 
+        let root_font_size_px = inherited.root_font_size_px;
         return WalkContext {
             doc_origin: parent_ctx.doc_origin,
             base_url: Some(parsed_url),
@@ -923,11 +953,14 @@ fn build_iframe_context<'a>(
             stylesheet: parent_ctx.stylesheet,
             ancestors,
             inherited,
+            root_font_size_px,
+            parent_is_flex_row_list: false,
             inherited_noise: inherited_noise | NoiseFlags::AD_OR_AFFILIATE,
             labels_by_for: parent_ctx.labels_by_for,
         };
     }
 
+    let root_font_size_px = inherited.root_font_size_px;
     WalkContext {
         doc_origin: parent_ctx.doc_origin,
         base_url: None,
@@ -939,6 +972,8 @@ fn build_iframe_context<'a>(
         stylesheet: parent_ctx.stylesheet,
         ancestors,
         inherited,
+        root_font_size_px,
+        parent_is_flex_row_list: false,
         inherited_noise: inherited_noise | NoiseFlags::AD_OR_AFFILIATE,
         labels_by_for: parent_ctx.labels_by_for,
     }

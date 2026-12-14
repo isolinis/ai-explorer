@@ -343,7 +343,11 @@ pub fn build_display_list(
                 let is_button_child = node
                     .parent
                     .and_then(|pid| graph.get(pid))
-                    .is_some_and(|p| matches!(p.role, SemanticRole::Button));
+                    .is_some_and(|p| {
+                        matches!(p.role, SemanticRole::Button)
+                            || (matches!(p.role, SemanticRole::Link { .. })
+                                && p.visual_style.background_color.is_some())
+                    });
                 let is_button_text = is_button_node || is_button_child;
                 let is_boxed_control = is_button_node
                     || matches!(node.role, SemanticRole::TextInput { .. })
@@ -371,8 +375,11 @@ pub fn build_display_list(
                     wrap_text_lines(raw_text, font_size, visible_rect.width, inset_x * 2.0)
                 };
                 let line_h = (font_size * 1.35).max(12.0);
+                let single_line = lines.len() == 1;
                 for (line_idx, line) in lines.into_iter().enumerate() {
-                    let y = if (is_button_text || is_icon_link || matches!(node.role, SemanticRole::TextInput { .. }))
+                    let y = if ((is_button_text && single_line)
+                        || is_icon_link
+                        || matches!(node.role, SemanticRole::TextInput { .. }))
                         && line_idx == 0
                     {
                         visible_rect.y + (visible_rect.height + font_size) * 0.5 - 2.0
@@ -489,14 +496,14 @@ fn safe_display_text(node: &SemanticNode) -> Option<String> {
 
 fn text_font_size(graph: &SemanticGraph, node: &SemanticNode) -> f32 {
     if let Some(px) = node.layout_hints.font_size_px {
-        return f32::from(px).clamp(10.0, 34.0);
+        return f32::from(px).clamp(10.0, 36.0);
     }
     if let Some(size) = heading_font_size(&node.role) {
         return size;
     }
     if let Some(parent) = node.parent.and_then(|pid| graph.get(pid)) {
         if let Some(px) = parent.layout_hints.font_size_px {
-            return f32::from(px).clamp(10.0, 34.0);
+            return f32::from(px).clamp(10.0, 36.0);
         }
         if let Some(size) = heading_font_size(&parent.role) {
             return size;
@@ -535,6 +542,45 @@ fn effective_text_align(graph: &SemanticGraph, node: &SemanticNode) -> TextAlign
         .unwrap_or(TextAlign::Left)
 }
 
+fn proportional_text_width(text: &str, font_size: f32) -> f32 {
+    let units: f32 = text
+        .chars()
+        .map(|ch| {
+            if matches!(
+                ch,
+                'i' | 'l'
+                    | 'I'
+                    | 'j'
+                    | 't'
+                    | 'f'
+                    | 'r'
+                    | '.'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '/'
+                    | '-'
+                    | '!'
+                    | '|'
+                    | ' '
+            ) {
+                0.35
+            } else if ch == 'm' || ch == 'w' || ch == 'M' || ch == 'W' || ch.is_ascii_uppercase() {
+                0.66
+            } else if ch.is_ascii_digit() || matches!(ch, '–' | '—') {
+                0.58
+            } else {
+                0.52
+            }
+        })
+        .sum();
+    units * font_size
+}
+
 fn aligned_text_x(
     rect: LayoutRect,
     text: &str,
@@ -542,7 +588,7 @@ fn aligned_text_x(
     align: TextAlign,
     inset_x: f32,
 ) -> f32 {
-    let est_w = (text.chars().count() as f32) * (font_size * 0.54);
+    let est_w = proportional_text_width(text, font_size);
     match align {
         TextAlign::Left => rect.x + inset_x,
         TextAlign::Center => (rect.x + (rect.width - est_w) * 0.5).max(rect.x + inset_x.min(4.0)),
@@ -683,24 +729,24 @@ fn wrap_text_lines(
     max_width: f32,
     horizontal_padding: f32,
 ) -> Vec<String> {
-    let char_w = (font_size * 0.55).max(4.0);
+    let char_w = (font_size * 0.49).max(4.0);
     let usable_width = (max_width - horizontal_padding).max(24.0);
-    let total_chars = text.chars().count();
-    if (total_chars as f32) * char_w <= usable_width + 4.0 {
+    if proportional_text_width(text, font_size) <= usable_width + 2.0 {
         return vec![text.to_string()];
     }
 
     let max_chars = (usable_width / char_w).floor().max(8.0) as usize;
     let mut lines = Vec::new();
     let mut current = String::new();
-    let mut current_len = 0usize;
+    let mut current_w = 0.0_f32;
+    let space_w = 0.33 * font_size;
 
     for word in text.split_whitespace() {
-        let word_len = word.chars().count();
-        if current_len == 0 {
-            if word_len <= max_chars {
+        let word_w = proportional_text_width(word, font_size);
+        if current.is_empty() {
+            if word_w <= usable_width + 2.0 {
                 current.push_str(word);
-                current_len = word_len;
+                current_w = word_w;
             } else {
                 // Partir palabras extremadamente largas (e.g., URLs) en segmentos de max_chars
                 let mut chunk = String::new();
@@ -711,18 +757,18 @@ fn wrap_text_lines(
                     }
                 }
                 if !chunk.is_empty() {
-                    current_len = chunk.chars().count();
+                    current_w = proportional_text_width(&chunk, font_size);
                     current = chunk;
                 }
             }
-        } else if current_len + 1 + word_len <= max_chars {
+        } else if current_w + space_w + word_w <= usable_width + 2.0 {
             current.push(' ');
             current.push_str(word);
-            current_len += 1 + word_len;
+            current_w += space_w + word_w;
         } else {
             lines.push(std::mem::take(&mut current));
             current.push_str(word);
-            current_len = word_len;
+            current_w = word_w;
         }
     }
 
