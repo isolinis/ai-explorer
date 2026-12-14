@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use tokio::sync::mpsc as tokio_mpsc;
 
@@ -508,15 +509,13 @@ fn spawn_image_fetches(
             };
 
             match bytes_res {
-                Ok(bytes) => match image::load_from_memory(&bytes) {
-                    Ok(decoded) => {
-                        let rgba_img = decoded.to_rgba8();
-                        let (w, h) = rgba_img.dimensions();
+                Ok(bytes) => match decode_image_to_rgba(&src, &bytes) {
+                    Ok((width, height, rgba)) => {
                         let _ = tx.send(AppEvent::ImageLoaded {
                             src,
-                            width: w as usize,
-                            height: h as usize,
-                            rgba: rgba_img.into_raw(),
+                            width,
+                            height,
+                            rgba,
                         });
                     }
                     Err(err) => {
@@ -535,17 +534,165 @@ fn spawn_image_fetches(
     }
 }
 
-pub fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
-    let rest = uri.strip_prefix("data:").or_else(|| uri.strip_prefix("DATA:"))?;
-    let (meta, payload) = rest.split_once(',')?;
-    if !meta.to_ascii_lowercase().contains(";base64") {
-        return None;
+pub fn decode_image_to_rgba(src: &str, bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    if is_svg_input(src, bytes) {
+        return rasterize_svg_to_rgba(bytes);
     }
-    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(&compact)
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
-        .ok()
+    let decoded = image::load_from_memory(bytes).map_err(|err| err.to_string())?;
+    let rgba_img = decoded.to_rgba8();
+    let (w, h) = rgba_img.dimensions();
+    Ok((w as usize, h as usize, rgba_img.into_raw()))
+}
+
+fn shared_svg_fontdb() -> &'static Arc<resvg::usvg::fontdb::Database> {
+    static FONTDB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    FONTDB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    })
+}
+
+fn is_svg_input(src: &str, bytes: &[u8]) -> bool {
+    let lower_src = src.trim().to_ascii_lowercase();
+    if lower_src.starts_with("data:image/svg+xml") {
+        return true;
+    }
+    let path_part = lower_src
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
+    if path_part.ends_with(".svg") {
+        return true;
+    }
+
+    let no_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let trimmed = trim_ascii_start(no_bom);
+    starts_with_ignore_ascii_case(trimmed, b"<svg")
+        || starts_with_ignore_ascii_case(trimmed, b"<?xml")
+}
+
+fn trim_ascii_start(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+fn rasterize_svg_to_rgba(bytes: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    let opt = resvg::usvg::Options {
+        fontdb: Arc::clone(shared_svg_fontdb()),
+        ..resvg::usvg::Options::default()
+    };
+    let tree = resvg::usvg::Tree::from_data(bytes, &opt)
+        .map_err(|err| format!("svg parse failed: {err}"))?;
+    let size = tree.size();
+    let raw_w = size.width().max(1.0);
+    let raw_h = size.height().max(1.0);
+
+    let mut scale = if raw_w.max(raw_h) < 64.0 {
+        2.0_f32
+    } else {
+        1.0_f32
+    };
+    let scaled_max = (raw_w * scale).max(raw_h * scale);
+    if scaled_max > 1024.0 {
+        scale *= 1024.0 / scaled_max;
+    }
+
+    let target_w = ((raw_w * scale).round() as u32).clamp(1, 1024);
+    let target_h = ((raw_h * scale).round() as u32).clamp(1, 1024);
+    let sx = target_w as f32 / size.width().max(f32::EPSILON);
+    let sy = target_h as f32 / size.height().max(f32::EPSILON);
+
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(target_w, target_h)
+        .ok_or_else(|| format!("svg pixmap allocation failed for {target_w}x{target_h}"))?;
+    let transform = resvg::tiny_skia::Transform::from_scale(sx, sy);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    // tiny_skia::Pixmap stores premultiplied RGBA, whereas egui::ColorImage::from_rgba_unmultiplied
+    // expects unmultiplied RGBA.
+    let mut rgba = pixmap.take();
+    let (pixels, _) = rgba.as_chunks_mut::<4>();
+    for px in pixels {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let a16 = a as u16;
+            px[0] = ((px[0] as u16 * 255 + (a16 / 2)) / a16).min(255) as u8;
+            px[1] = ((px[1] as u16 * 255 + (a16 / 2)) / a16).min(255) as u8;
+            px[2] = ((px[2] as u16 * 255 + (a16 / 2)) / a16).min(255) as u8;
+        }
+    }
+
+    Ok((target_w as usize, target_h as usize, rgba))
+}
+
+pub fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
+    let rest = if uri.len() >= 5 && uri[..5].eq_ignore_ascii_case("data:") {
+        &uri[5..]
+    } else {
+        return None;
+    };
+    let (meta, payload) = rest.split_once(',')?;
+    let meta_lower = meta.to_ascii_lowercase();
+    let is_base64 = meta_lower.split(';').any(|part| part.trim() == "base64");
+    if is_base64 {
+        let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        return base64::engine::general_purpose::STANDARD
+            .decode(&compact)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
+            .ok();
+    }
+
+    let media_type = meta_lower.split(';').next().unwrap_or("").trim();
+    if media_type == "image/svg+xml" {
+        return Some(percent_decode_rfc2397(payload));
+    }
+
+    None
+}
+
+fn percent_decode_rfc2397(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn make_snapshot(session: &AgentSession, render_options: RenderOptions) -> UiSnapshot {
@@ -617,5 +764,66 @@ mod tests {
             saw_image,
             "worker must deliver ImageLoaded asynchronously without waiting for another AppCommand"
         );
+    }
+
+    #[test]
+    fn rasterizes_inline_svg_to_non_empty_unmultiplied_rgba() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#ff6600"/></svg>"##;
+        let (width, height, rgba) =
+            decode_image_to_rgba("https://news.ycombinator.com/y18.svg?v=1", svg)
+                .expect("svg rasterization should succeed");
+        assert_eq!(width, 64);
+        assert_eq!(height, 64);
+        assert_eq!(rgba.len(), width * height * 4);
+        assert_eq!(&rgba[0..4], &[0xff, 0x66, 0x00, 0xff]);
+
+        // Verify premultiplied -> unmultiplied conversion on semi-transparent pixels
+        let semi_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#ff6600" fill-opacity="0.5"/></svg>"##;
+        let (sw, sh, srgba) =
+            decode_image_to_rgba("semi.svg", semi_svg).expect("semi-transparent svg should decode");
+        assert_eq!((sw, sh), (32, 32));
+        assert!(
+            srgba[3] > 120 && srgba[3] < 136,
+            "expected ~50% alpha, got {}",
+            srgba[3]
+        );
+        assert!(
+            srgba[0] >= 250,
+            "expected unmultiplied red ~255, got {}",
+            srgba[0]
+        );
+        assert!(
+            (96..=108).contains(&srgba[1]),
+            "expected unmultiplied green ~102, got {}",
+            srgba[1]
+        );
+    }
+
+    #[test]
+    fn decodes_non_base64_svg_data_uri() {
+        let uri = "data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'18'%20height%3D'18'%3E%3Crect%20width%3D'18'%20height%3D'18'%20fill%3D'orange'%2F%3E%3C%2Fsvg%3E";
+        let bytes = decode_data_uri(uri).expect("non-base64 svg data URI should decode");
+        let (width, height, rgba) =
+            decode_image_to_rgba(uri, &bytes).expect("decoded svg data URI should rasterize");
+        assert_eq!(width, 36);
+        assert_eq!(height, 36);
+        assert_eq!(rgba.len(), width * height * 4);
+        assert_eq!(&rgba[0..4], &[255, 165, 0, 255]);
+
+        // RFC 2397 keeps '+' literal in non-base64 data URIs
+        let plus_uri = "data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"><title>a+b</title></svg>";
+        let plus_bytes = decode_data_uri(plus_uri).expect("utf8 svg data URI should decode");
+        assert!(String::from_utf8_lossy(&plus_bytes).contains("a+b"));
+    }
+
+    #[test]
+    fn rejects_invalid_svg_gracefully() {
+        let err = decode_image_to_rgba("https://example.com/broken.svg", b"<svg><broken")
+            .expect_err("invalid svg should return Err");
+        assert!(!err.is_empty());
+
+        let err_bom = decode_image_to_rgba("https://example.com/image", b"\xEF\xBB\xBF<svg><broken")
+            .expect_err("invalid BOM svg should return Err");
+        assert!(!err_bom.is_empty());
     }
 }

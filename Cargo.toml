@@ -37,6 +37,7 @@ markup5ever_rcdom = "0.3"
 taffy = "0.7"
 eframe = "0.31"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+resvg = "0.45"
 base64 = "0.22"
 anyhow = "1"
 
