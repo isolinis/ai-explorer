@@ -2,8 +2,9 @@ pub mod css;
 
 use anyhow::Result;
 use css::{ElementMatchInfo, InheritedStyle, Stylesheet};
-use html5ever::parse_document;
 use html5ever::tendril::TendrilSink;
+use html5ever::tree_builder::TreeBuilderOpts;
+use html5ever::{ParseOpts, parse_document};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use semantic_dom::{
     ActionCapabilities, JustifyContentMode, LayoutHints, NoiseFlags, Provenance, SemanticGraph,
@@ -39,9 +40,19 @@ impl<'a> WalkContext<'a> {
     }
 }
 
+fn non_scripting_parse_opts() -> ParseOpts {
+    ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// Extrae URLs de `<link rel="stylesheet" href="...">` resueltas contra el origen del documento.
 pub fn extract_stylesheet_urls(html: &str, origin: &str) -> Vec<String> {
-    let Ok(dom) = parse_document(RcDom::default(), Default::default())
+    let Ok(dom) = parse_document(RcDom::default(), non_scripting_parse_opts())
         .from_utf8()
         .read_from(&mut html.as_bytes())
     else {
@@ -54,6 +65,121 @@ pub fn extract_stylesheet_urls(html: &str, origin: &str) -> Vec<String> {
     let mut urls = Vec::new();
     collect_stylesheet_links(&dom.document, base_url.as_ref(), &mut urls);
     urls
+}
+
+/// Extrae el primer `<meta http-equiv="refresh" content="...">` válido (en `<head>` o `<noscript>`),
+/// devolviendo `(delay_secs, resolved_url)`. Rechaza URLs vacías, `javascript:`/`data:`, y bucles propios.
+pub fn extract_meta_refresh(html: &str, base_url: &str) -> Option<(u64, String)> {
+    let dom = parse_document(RcDom::default(), non_scripting_parse_opts())
+        .from_utf8()
+        .read_from(&mut html.as_bytes())
+        .ok()?;
+    let base = Url::parse(base_url)
+        .ok()
+        .filter(|parsed| matches!(parsed.origin(), Origin::Tuple(_, _, _)));
+    find_meta_refresh(&dom.document, base.as_ref(), base_url)
+}
+
+fn find_meta_refresh(
+    handle: &Handle,
+    base: Option<&Url>,
+    raw_base_url: &str,
+) -> Option<(u64, String)> {
+    if let NodeData::Element { name, attrs, .. } = &handle.data
+        && name.local.as_ref() == "meta"
+    {
+        let attrs_borrowed = attrs.borrow();
+        let mut is_refresh = false;
+        let mut content: Option<String> = None;
+        for attr in attrs_borrowed.iter() {
+            match attr.name.local.as_ref() {
+                "http-equiv" => {
+                    if attr.value.trim().eq_ignore_ascii_case("refresh") {
+                        is_refresh = true;
+                    }
+                }
+                "content" => content = Some(attr.value.to_string()),
+                _ => {}
+            }
+        }
+        if is_refresh
+            && let Some(raw_content) = content
+            && let Some(parsed) = parse_meta_refresh_content(&raw_content, base, raw_base_url)
+        {
+            return Some(parsed);
+        }
+    }
+
+    for child in handle.children.borrow().iter() {
+        if let Some(found) = find_meta_refresh(child, base, raw_base_url) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn parse_meta_refresh_content(
+    content: &str,
+    base: Option<&Url>,
+    raw_base_url: &str,
+) -> Option<(u64, String)> {
+    let (delay_part, rest) = content.split_once([';', ','])?;
+    let delay_trimmed = delay_part.trim();
+    let delay_secs = if delay_trimmed.is_empty() {
+        0
+    } else {
+        delay_trimmed.parse::<u64>().ok()?
+    };
+
+    let url_part = rest.trim_start();
+    if !url_part
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"url"))
+    {
+        return None;
+    }
+    let after_url = url_part[3..].trim_start();
+    let after_eq = after_url.strip_prefix('=')?.trim();
+
+    let unquoted = after_eq
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| after_eq.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(after_eq)
+        .trim();
+
+    if unquoted.is_empty() {
+        return None;
+    }
+
+    let lower = unquoted.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("vbscript:")
+    {
+        return None;
+    }
+
+    let resolved_url = if let Some(b) = base {
+        b.join(unquoted).ok()?
+    } else {
+        Url::parse(unquoted).ok()?
+    };
+
+    if matches!(
+        resolved_url.scheme().to_ascii_lowercase().as_str(),
+        "javascript" | "data" | "vbscript"
+    ) {
+        return None;
+    }
+
+    let resolved = resolved_url.to_string();
+    if resolved == raw_base_url || base.is_some_and(|b| b.as_str() == resolved) {
+        return None;
+    }
+
+    Some((delay_secs, resolved))
 }
 
 pub fn parse_html_to_semantic(html: &str, origin: &str) -> Result<SemanticGraph> {
@@ -74,7 +200,7 @@ pub fn parse_html_to_semantic_with_base(
     origin: &str,
     external_stylesheets: &[String],
 ) -> Result<SemanticGraph> {
-    let dom = parse_document(RcDom::default(), Default::default())
+    let dom = parse_document(RcDom::default(), non_scripting_parse_opts())
         .from_utf8()
         .read_from(&mut html.as_bytes())?;
 
@@ -223,10 +349,7 @@ fn walk_dom(
                 let tag = name.local.as_ref();
 
                 // Descartar ruido no semántico (los <style> y <link> ya se extrajeron previamente)
-                if matches!(
-                    tag,
-                    "script" | "style" | "noscript" | "meta" | "link" | "head" | "svg"
-                ) {
+                if matches!(tag, "script" | "style" | "meta" | "link" | "head" | "svg") {
                     continue;
                 }
 
@@ -1341,5 +1464,128 @@ mod tests {
         assert_eq!(cells[0].visual_style.colspan, 1);
         assert_eq!(cells[1].visual_style.width_percent, Some(50));
         assert_eq!(cells[1].visual_style.colspan, 2);
+    }
+
+    #[test]
+    fn walks_noscript_fallback_and_respects_display_block_override() {
+        let html = r#"
+            <html>
+              <body>
+                <noscript>
+                  <style>table,div,span,p{display:none}</style>
+                  <meta http-equiv="refresh" content="0;url=/httpservice/retry/enablejs?sei=abc" />
+                  <div style="display:block">Haz clic <a href="/retry">aquí</a> si no se te redirecciona.</div>
+                </noscript>
+                <div style="display:none">Hidden</div>
+              </body>
+            </html>
+        "#;
+
+        let graph = parse_html_to_semantic(html, "https://www.google.com").expect("parse");
+        let safe = graph.project_for_agent(&strict_policy());
+
+        assert!(
+            safe.iter()
+                .any(|n| n.text.as_deref().is_some_and(|t| t.contains("Haz clic"))),
+            "expected <noscript> fallback text to appear in safe projection, got: {safe:?}"
+        );
+        let link_node = safe
+            .iter()
+            .find(|n| {
+                n.role
+                    == SemanticRole::Link {
+                        href: "https://www.google.com/retry".to_string(),
+                    }
+            })
+            .unwrap_or_else(|| {
+                panic!("expected <noscript> link to appear in safe projection, got: {safe:?}")
+            });
+        assert!(
+            safe.iter()
+                .any(|n| n.parent == Some(link_node.id) && n.text.as_deref() == Some("aquí")),
+            "expected <noscript> link child text 'aquí', got: {safe:?}"
+        );
+        assert!(
+            !safe
+                .iter()
+                .any(|n| n.text.as_deref().is_some_and(|t| t.contains("Hidden"))),
+            "expected display:none outside <noscript> to remain pruned"
+        );
+    }
+
+    #[test]
+    fn extracts_meta_refresh_redirect_from_head_and_noscript() {
+        let noscript_html = r#"
+            <html>
+              <body>
+                <noscript>
+                  <meta content="0;url=/httpservice/retry/enablejs?sei=abc" http-equiv="refresh">
+                </noscript>
+              </body>
+            </html>
+        "#;
+        assert_eq!(
+            extract_meta_refresh(noscript_html, "https://www.google.com/search?q=rust"),
+            Some((
+                0,
+                "https://www.google.com/httpservice/retry/enablejs?sei=abc".to_string()
+            ))
+        );
+
+        let head_html = r#"
+            <html>
+              <head>
+                <meta http-equiv="Refresh" content="3; URL='https://www.google.com/next'">
+              </head>
+            </html>
+        "#;
+        assert_eq!(
+            extract_meta_refresh(head_html, "https://www.google.com/search?q=rust"),
+            Some((3, "https://www.google.com/next".to_string()))
+        );
+
+        let js_html = r#"<html><head><meta http-equiv="refresh" content="0;url=javascript:alert(1)"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(js_html, "https://www.google.com/search"),
+            None
+        );
+
+        let data_html = r#"<html><head><meta http-equiv="refresh" content="0;url=data:text/html,<h1>Hi</h1>"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(data_html, "https://www.google.com/search"),
+            None
+        );
+
+        let missing_url_html = r#"<html><head><meta http-equiv="refresh" content="5"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(missing_url_html, "https://www.google.com/search"),
+            None
+        );
+
+        let no_url_prefix_html = r#"<html><head><meta http-equiv="refresh" content="0;https://www.google.com/next"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(no_url_prefix_html, "https://www.google.com/search"),
+            None
+        );
+
+        let self_loop_html = r#"<html><head><meta http-equiv="refresh" content="0;url=/search?q=rust"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(self_loop_html, "https://www.google.com/search?q=rust"),
+            None
+        );
+
+        // Non-ASCII UTF-8 bytes near index 3 must never panic
+        let non_ascii_invalid =
+            r#"<html><head><meta http-equiv="refresh" content="0; abé"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(non_ascii_invalid, "https://www.google.com/search"),
+            None
+        );
+
+        let non_ascii_url = r#"<html><head><meta http-equiv="refresh" content="0; url=https://example.com/café"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(non_ascii_url, "https://www.google.com/search"),
+            Some((0, "https://example.com/caf%C3%A9".to_string()))
+        );
     }
 }

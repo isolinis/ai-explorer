@@ -186,6 +186,9 @@ impl Stylesheet {
         }
         matched.sort_by_key(|(spec, order, _)| (*spec, *order));
 
+        let html_hidden = visibility.contains(VisibilityFlags::CLIPPED_OR_HIDDEN);
+        let mut css_display_none = false;
+
         let mut layout_hints = LayoutHints::default();
         let mut visual_style = VisualStyle::default();
         let mut explicit_text_color: Option<CssColor> = None;
@@ -217,6 +220,7 @@ impl Stylesheet {
                     base_font,
                     root_font,
                     &mut visibility,
+                    &mut css_display_none,
                     &mut layout_hints,
                     &mut visual_style,
                     &mut explicit_text_color,
@@ -241,6 +245,7 @@ impl Stylesheet {
                     base_font,
                     root_font,
                     &mut visibility,
+                    &mut css_display_none,
                     &mut layout_hints,
                     &mut visual_style,
                     &mut explicit_text_color,
@@ -697,6 +702,7 @@ fn apply_declaration(
     base_font: f32,
     root_font: f32,
     visibility: &mut VisibilityFlags,
+    css_display_none: &mut bool,
     hints: &mut LayoutHints,
     visual: &mut VisualStyle,
     explicit_text_color: &mut Option<CssColor>,
@@ -1535,6 +1541,17 @@ mod tests {
         let computed = sheet.compute_style(
             &[],
             &link,
+    fn display_block_overrides_earlier_display_none() {
+        let sheet = Stylesheet::parse(&["div { display: none; }".to_string()]);
+        let div_el = ElementMatchInfo {
+            tag: "div".to_string(),
+            id: None,
+            classes: vec![],
+        };
+
+        let hidden_only = sheet.compute_style(
+            &[],
+            &div_el,
             None,
             VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             &InheritedStyle::default(),
