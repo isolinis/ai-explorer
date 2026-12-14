@@ -135,23 +135,26 @@ pub fn render_canvas(
                         Color32::WHITE,
                     );
                 } else {
+                    let img_clip = clip_painter.with_clip_rect(egui_rect.intersect(response.rect));
                     let cr = CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
-                    clip_painter.rect_filled(egui_rect, cr, Color32::from_rgb(226, 232, 240));
-                    let label = if let Some(reason) = failed_images.get(src) {
-                        let short_alt = alt.as_deref().unwrap_or("image");
-                        let short_err: String = reason.chars().take(48).collect();
-                        format!("[IMG: {short_alt} — {short_err}]")
-                    } else {
-                        let hint = alt.as_deref().unwrap_or("loading…");
-                        format!("[IMG: {hint}]")
-                    };
-                    clip_painter.text(
-                        egui_rect.min + vec2(6.0, 6.0),
-                        Align2::LEFT_TOP,
-                        label,
-                        FontId::proportional(11.0),
-                        Color32::from_rgb(71, 85, 105),
-                    );
+                    img_clip.rect_filled(egui_rect, cr, Color32::from_rgb(226, 232, 240));
+                    if egui_rect.width() >= 24.0 && egui_rect.height() >= 18.0 {
+                        let label = if let Some(reason) = failed_images.get(src) {
+                            let short_alt = alt.as_deref().unwrap_or("image");
+                            let short_err: String = reason.chars().take(48).collect();
+                            format!("[IMG: {short_alt} — {short_err}]")
+                        } else {
+                            let hint = alt.as_deref().unwrap_or("loading…");
+                            format!("[IMG: {hint}]")
+                        };
+                        img_clip.text(
+                            egui_rect.min + vec2(6.0, 6.0),
+                            Align2::LEFT_TOP,
+                            label,
+                            FontId::proportional(11.0),
+                            Color32::from_rgb(71, 85, 105),
+                        );
+                    }
                 }
             }
             DisplayCommand::DrawBadge {
