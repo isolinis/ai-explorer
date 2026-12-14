@@ -1,5 +1,5 @@
 use crate::vault::LocalVault;
-use crate::{AuditEntry, PolicyDenialReason, RuntimeConfig};
+use crate::{AuditEntry, JsPolicy, PolicyDenialReason, RuntimeConfig};
 use semantic_dom::{
     ActionCapabilities, AgentSecurityPolicy, SemanticGraph, SemanticNode, SemanticNodeId,
     SemanticRole, TrustLevel,
@@ -50,6 +50,7 @@ pub fn bureaucratic_autofill_config(origin: &str) -> RuntimeConfig {
         same_origin_only: true,
         allowed_origins: Some(vec![origin.to_string()]),
         max_actions: None,
+        js: JsPolicy::no_network(),
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::{PageLoader, RuntimeConfig};
+use crate::{JsPolicy, PageLoader, RuntimeConfig};
 use engine_parser::parse_html_to_semantic_with_base;
 use semantic_dom::{
     ActionCapabilities, AgentSecurityPolicy, SafeAgentNode, SemanticGraph, SemanticRole,
@@ -52,6 +52,7 @@ pub fn read_only_comparison_config(allowed_origins: Option<Vec<String>>) -> Runt
         same_origin_only: false,
         allowed_origins,
         max_actions: None,
+        js: JsPolicy::disabled(),
     }
 }
 
@@ -172,7 +173,7 @@ async fn analyze_single_target<L: PageLoader>(
     policy: &AgentSecurityPolicy,
 ) -> ComparisonRow {
     let start = Instant::now();
-    let loaded = match loader.load(target).await {
+    let loaded = match loader.load_with_options(target, false).await {
         Ok(page) => page,
         Err(err) => {
             return ComparisonRow {

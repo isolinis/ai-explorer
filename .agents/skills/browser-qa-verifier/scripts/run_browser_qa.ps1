@@ -186,6 +186,13 @@ $scriptSteps = @(
     @{ op = "set_view"; view = "reader_on" },
     @{ op = "wait_ms"; ms = 400 },
     @{ op = "screenshot"; path = "target/qa_5_clean_reader.png" },
+    @{ op = "set_view"; view = "reader_off" },
+    @{ op = "navigate"; target = "tests/fixtures/js_interactive_app.html" },
+    @{ op = "wait_ms"; ms = 500 },
+    @{ op = "click_label"; label = "Sumar unidad" },
+    @{ op = "set_tab"; tab = "console" },
+    @{ op = "wait_ms"; ms = 400 },
+    @{ op = "screenshot"; path = "target/qa_6_js_app.png" },
     @{ op = "quit"; report_path = "target/qa_report.json" }
 )
 
@@ -193,6 +200,7 @@ $scriptJson = $scriptSteps | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText("target/qa_script.json", $scriptJson, [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "[QA] 4/5 Running Suite 1 (Local HTTP + Security Scenarios) against $baseUrl ..." -ForegroundColor Cyan
+Remove-Item -Path "target/qa_1_search_typed.png","target/qa_2_search_results.png","target/qa_3_compare.png","target/qa_4_vault_autofill.png","target/qa_5_clean_reader.png","target/qa_6_js_app.png","target/qa_report.json" -Force -ErrorAction SilentlyContinue
 try {
     $proc = Start-Process -FilePath "target\debug\ai-explorer-gui.exe" `
         -ArgumentList @("$baseUrl/", "--gui-script", "target/qa_script.json") `
@@ -202,6 +210,9 @@ try {
         Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
         throw "ai-explorer-gui.exe timed out after 35s during Suite 1"
     }
+    if ($proc.ExitCode -ne 0) {
+        throw "ai-explorer-gui.exe exited with non-zero code $($proc.ExitCode) during Suite 1"
+    }
 } finally {
     Stop-Job -Job $serverJob -ErrorAction SilentlyContinue
     Remove-Job -Job $serverJob -Force -ErrorAction SilentlyContinue
@@ -210,7 +221,7 @@ try {
 if (-not (Test-Path "target/qa_report.json")) {
     throw "target/qa_report.json was not generated"
 }
-Write-Host "[QA] Suite 1 complete -> target/qa_report.json + target/qa_1..5.png" -ForegroundColor Green
+Write-Host "[QA] Suite 1 complete -> target/qa_report.json + target/qa_1..6.png" -ForegroundColor Green
 
 # ==============================================================================
 # SUITE 2: Live Public WWW Navigation (Google, Wikipedia, Hacker News, Rust-lang)
@@ -251,6 +262,7 @@ if (-not $SkipLiveWww) {
     [System.IO.File]::WriteAllText("target/qa_www_script.json", $wwwJson, [System.Text.UTF8Encoding]::new($false))
 
     Write-Host "[QA] 5/5 Running Suite 2 (Live Public WWW: Google, Wikipedia, HN, Rust-lang)..." -ForegroundColor Cyan
+    Remove-Item -Path "target/qa_www_1_google.png","target/qa_www_2_google_search.png","target/qa_www_3_wikipedia.png","target/qa_www_4_wikipedia_reader.png","target/qa_www_5_hn.png","target/qa_www_6_rust_lang.png","target/qa_www_report.json" -Force -ErrorAction SilentlyContinue
     $procWww = Start-Process -FilePath "target\debug\ai-explorer-gui.exe" `
         -ArgumentList @("https://www.google.com", "--gui-script", "target/qa_www_script.json") `
         -PassThru
@@ -258,6 +270,9 @@ if (-not $SkipLiveWww) {
     if (-not $exitedWww) {
         Stop-Process -Id $procWww.Id -Force -ErrorAction SilentlyContinue
         throw "ai-explorer-gui.exe timed out after 60s during Suite 2 (Live WWW)"
+    }
+    if ($procWww.ExitCode -ne 0) {
+        throw "ai-explorer-gui.exe exited with non-zero code $($procWww.ExitCode) during Suite 2 (Live WWW)"
     }
     if (-not (Test-Path "target/qa_www_report.json")) {
         throw "target/qa_www_report.json was not generated"
