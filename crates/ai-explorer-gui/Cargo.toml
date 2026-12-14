@@ -14,5 +14,6 @@ engine-net.workspace = true
 engine-render.workspace = true
 image.workspace = true
 semantic-dom.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

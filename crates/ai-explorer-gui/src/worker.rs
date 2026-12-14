@@ -1,8 +1,10 @@
 use crate::copilot::{LlmSettings, interpret_prompt, run_llm_turn};
 use ai_runtime::{
-    ActionOutcome, AgentAction, AgentObservation, AgentSession, AuditEntry, DefaultPageLoader,
-    RuntimeConfig, ToolDefinition, ToolInvocation,
+    ActionOutcome, AgentAction, AgentObservation, AgentSession, AuditEntry,
+    AutofillExecutionReport, ComparisonReport, DefaultPageLoader, LocalVault, RuntimeConfig,
+    ToolDefinition, ToolInvocation, compare_targets, probe_read_only_buy_block,
 };
+use semantic_dom::SemanticNodeId;
 use base64::Engine;
 use eframe::egui;
 use engine_layout::Viewport;
@@ -50,6 +52,15 @@ pub enum AppCommand {
     UpdateRenderOptions(RenderOptions),
     ResizeViewport(f32, f32),
     ExportSvg(String),
+    RunComparison(Vec<String>),
+    ProbeBuyBlock(String),
+    RunLocalAutofill(LocalVault),
+    HumanType {
+        node_id: SemanticNodeId,
+        text: String,
+    },
+    HumanSubmitFromInput(SemanticNodeId),
+    HumanSubmit(SemanticNodeId),
     CopilotPrompt {
         prompt: String,
         llm: Option<LlmSettings>,
@@ -59,6 +70,12 @@ pub enum AppCommand {
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     Snapshot(Box<UiSnapshot>),
+    ComparisonReady(ComparisonReport),
+    BuyBlockProbeResult {
+        target: String,
+        verdict: String,
+    },
+    AutofillDone(AutofillExecutionReport),
     ImageLoaded {
         src: String,
         width: usize,
@@ -251,6 +268,102 @@ async fn worker_loop(
                     Err(err) => send(AppEvent::Error(format!("SVG export failed: {err}"))),
                 }
             }
+            AppCommand::RunComparison(targets) => {
+                send(AppEvent::Status(format!(
+                    "Comparing {} sources in pure semantic READ_ONLY mode…",
+                    targets.len()
+                )));
+                let report = compare_targets(&targets, &loader).await;
+                send(AppEvent::Status(format!(
+                    "Compared {} sources in {} ms (READ_ONLY enforced)",
+                    report.rows.len(),
+                    report.total_ms
+                )));
+                send(AppEvent::ComparisonReady(report));
+            }
+            AppCommand::ProbeBuyBlock(target) => {
+                let verdict = probe_read_only_buy_block(&target, &loader).await;
+                send(AppEvent::Status(verdict.clone()));
+                send(AppEvent::BuyBlockProbeResult { target, verdict });
+            }
+            AppCommand::RunLocalAutofill(vault) => {
+                let report = session.execute_local_autofill(&vault);
+                let status = format!(
+                    "Local autofill filled {} fields ({} redacted in audit) — SUBMIT locked for agent",
+                    report.filled_count, report.redacted_count
+                );
+                send(AppEvent::AutofillDone(report));
+                send(AppEvent::Snapshot(Box::new(make_snapshot(
+                    &session,
+                    render_options,
+                ))));
+                send(AppEvent::Status(status));
+            }
+            AppCommand::HumanType { node_id, text } => {
+                if let Err(err) = session.human_type_text(node_id, text) {
+                    send(AppEvent::Error(format!("Input edit error: {err}")));
+                } else {
+                    send(AppEvent::Snapshot(Box::new(make_snapshot(
+                        &session,
+                        render_options,
+                    ))));
+                }
+            }
+            AppCommand::HumanSubmitFromInput(node_id) => {
+                if let Some(search_url) = session.build_form_get_url(node_id) {
+                    send(AppEvent::Status(format!("Searching {search_url}…")));
+                    match session
+                        .execute(
+                            AgentAction::Navigate {
+                                target: search_url.clone(),
+                            },
+                            &loader,
+                        )
+                        .await
+                    {
+                        Ok(outcome) => {
+                            requested_images.clear();
+                            send(AppEvent::ActionFeedback(outcome));
+                            let snap = make_snapshot(&session, render_options);
+                            spawn_image_fetches(&snap, &mut requested_images, &evt_tx, &ctx);
+                            send(AppEvent::Snapshot(Box::new(snap)));
+                            send(AppEvent::Status(format!("Loaded {}", session.url())));
+                        }
+                        Err(err) => send(AppEvent::Error(format!("Search navigation error: {err}"))),
+                    }
+                } else if let Some(form_id) = session.enclosing_form(node_id) {
+                    match session.execute_human_submit(form_id) {
+                        Ok(outcome) => {
+                            send(AppEvent::ActionFeedback(outcome));
+                            send(AppEvent::Snapshot(Box::new(make_snapshot(
+                                &session,
+                                render_options,
+                            ))));
+                            send(AppEvent::Status(format!(
+                                "Form #{} submitted by human Enter key",
+                                form_id.0
+                            )));
+                        }
+                        Err(err) => send(AppEvent::Error(format!("Form submit error: {err}"))),
+                    }
+                } else {
+                    send(AppEvent::Status(format!("Updated input #{}", node_id.0)));
+                }
+            }
+            AppCommand::HumanSubmit(form_id) => match session.execute_human_submit(form_id) {
+                Ok(outcome) => {
+                    send(AppEvent::ActionFeedback(outcome));
+                    send(AppEvent::Snapshot(Box::new(make_snapshot(
+                        &session,
+                        render_options,
+                    ))));
+                    send(AppEvent::Status(format!(
+                        "Form #{} submitted via physical human confirmation",
+                        form_id.0
+                    )));
+                }
+                Err(err) => send(AppEvent::Error(format!("Human submit error: {err}"))),
+            },
             AppCommand::CopilotPrompt { prompt, llm } => {
                 if let Some(settings) = llm
                     && settings.enabled

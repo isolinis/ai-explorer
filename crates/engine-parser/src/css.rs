@@ -858,8 +858,12 @@ fn apply_declaration(
                 hints.top_px = Some(px);
             }
         }
-        "position" if matches!(val.as_str(), "absolute" | "fixed") => {
+        "position" if val == "absolute" => {
             hints.position_absolute = true;
+        }
+        "position" if val == "fixed" => {
+            hints.position_absolute = true;
+            hints.position_fixed = true;
         }
         "overflow" | "overflow-x" | "overflow-y" if matches!(val.as_str(), "hidden" | "clip") => {
             hints.overflow_hidden = true;

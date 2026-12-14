@@ -249,6 +249,22 @@ impl VisualStyle {
     }
 }
 
+bitflags! {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct NoiseFlags: u8 {
+        const COOKIE_BANNER    = 0b0001;
+        const FLOATING_OVERLAY = 0b0010;
+        const AD_OR_AFFILIATE  = 0b0100;
+        const SEO_BOILERPLATE  = 0b1000;
+    }
+}
+
+impl NoiseFlags {
+    pub fn is_clean(&self) -> bool {
+        self.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutHints {
     pub width_px: Option<i32>,
@@ -257,6 +273,7 @@ pub struct LayoutHints {
     pub top_px: Option<i32>,
     pub z_index: i32,
     pub position_absolute: bool,
+    pub position_fixed: bool,
     pub overflow_hidden: bool,
     pub opaque_background: bool,
     pub font_size_px: Option<u16>,
@@ -278,6 +295,12 @@ pub struct SemanticNode {
     pub label: Option<String>,
     pub value: Option<String>,
     pub visibility: VisibilityFlags,
+    #[serde(default)]
+    pub noise: NoiseFlags,
+    #[serde(default)]
+    pub field_name: Option<String>,
+    #[serde(default)]
+    pub form_action: Option<String>,
     #[serde(default)]
     pub layout_hints: LayoutHints,
     #[serde(default)]
@@ -322,6 +345,9 @@ impl SemanticGraph {
             label: Some(origin.clone()),
             value: None,
             visibility: VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            noise: NoiseFlags::empty(),
+            field_name: None,
+            form_action: None,
             layout_hints: LayoutHints::default(),
             visual_style: VisualStyle::default(),
             provenance: Provenance {
@@ -371,6 +397,9 @@ impl SemanticGraph {
             label: spec.label,
             value: spec.value,
             visibility: spec.visibility,
+            noise: NoiseFlags::empty(),
+            field_name: None,
+            form_action: None,
             layout_hints: spec.layout_hints,
             visual_style: spec.visual_style,
             provenance: spec.provenance,
@@ -385,7 +414,15 @@ impl SemanticGraph {
     /// desde la raíz para podar subárboles ocultos, no confiables o sensibles.
     pub fn project_for_agent(&self, policy: &AgentSecurityPolicy) -> Vec<SafeAgentNode> {
         let mut out = Vec::new();
-        self.project_subtree(self.root, None, policy, &mut out);
+        self.project_subtree(self.root, None, policy, false, &mut out);
+        out
+    }
+
+    /// Proyecta el grafo eliminando además banners de cookies, overlays flotantes,
+    /// publicidad/afiliados y relleno SEO de baja entropía (`NoiseFlags`).
+    pub fn project_clean_for_agent(&self, policy: &AgentSecurityPolicy) -> Vec<SafeAgentNode> {
+        let mut out = Vec::new();
+        self.project_subtree(self.root, None, policy, true, &mut out);
         out
     }
 
@@ -394,6 +431,7 @@ impl SemanticGraph {
         node_id: SemanticNodeId,
         projected_parent: Option<SemanticNodeId>,
         policy: &AgentSecurityPolicy,
+        strip_noise: bool,
         out: &mut Vec<SafeAgentNode>,
     ) {
         let Some(node) = self.get(node_id) else {
@@ -401,6 +439,9 @@ impl SemanticGraph {
         };
 
         if !self.is_node_allowed(node, policy) {
+            return;
+        }
+        if strip_noise && !node.noise.is_clean() {
             return;
         }
         if node.visual_style.is_line_break {
@@ -425,7 +466,7 @@ impl SemanticGraph {
         });
 
         for &child_id in &node.children {
-            self.project_subtree(child_id, Some(node.id), policy, out);
+            self.project_subtree(child_id, Some(node.id), policy, strip_noise, out);
         }
     }
 

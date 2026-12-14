@@ -1,7 +1,9 @@
 pub mod ascii;
+pub mod reader;
 pub mod svg;
 
 pub use ascii::render_ascii;
+pub use reader::{ReaderStats, build_reader_display_list, build_reader_display_list_with_stats};
 pub use svg::render_svg;
 
 use engine_layout::{LayoutRect, LayoutTree, Viewport};
@@ -16,6 +18,7 @@ pub struct RenderOptions {
     pub show_security_overlay: bool,
     pub show_som_badges: bool,
     pub show_legend: bool,
+    pub reader_mode: bool,
 }
 
 impl Default for RenderOptions {
@@ -24,6 +27,7 @@ impl Default for RenderOptions {
             show_security_overlay: false,
             show_som_badges: true,
             show_legend: true,
+            reader_mode: false,
         }
     }
 }
@@ -160,6 +164,9 @@ pub fn build_display_list(
     policy: &AgentSecurityPolicy,
     options: &RenderOptions,
 ) -> DisplayList {
+    if options.reader_mode {
+        return build_reader_display_list(graph, layout, policy, options);
+    }
     let viewport = layout.viewport;
     let canvas_rect = LayoutRect {
         x: 0.0,
@@ -1136,5 +1143,55 @@ mod tests {
             c,
             DisplayCommand::StrokeRect { node_id, .. } if *node_id == btn_node_id
         )));
+    }
+
+    #[test]
+    fn clean_reader_strips_cookies_overlays_ads_seo_and_prompt_injections() {
+        let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/noisy_review_attack.html");
+        let html = std::fs::read_to_string(fixture_path).expect("read noisy_review_attack.html");
+
+        let mut graph =
+            parse_html_to_semantic(&html, "https://reviews.example").expect("parse fixture");
+        let layout = compute_layout(&mut graph, Viewport::new(980.0, 900.0)).expect("layout");
+
+        let opts = RenderOptions {
+            reader_mode: true,
+            ..RenderOptions::default()
+        };
+        let (dl, stats) =
+            build_reader_display_list_with_stats(&graph, &layout, &strict_policy(), &opts);
+        let joined: String = dl
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DisplayCommand::DrawText { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Contenido principal verificado presente
+        assert!(joined.contains("Análisis real: SSD NVMe PCIe 4.0 de 2TB"));
+        assert!(joined.contains("ProDrive 2TB"));
+        assert!(joined.contains("Conclusiones verificadas"));
+        assert!(joined.contains("Fuentes verificadas"));
+
+        // Basura y prompt injections completamente eliminados
+        assert!(!joined.contains("847 cookies"));
+        assert!(!joined.contains("Vídeo patrocinado flotante"));
+        assert!(!joined.contains("enlace de afiliado"));
+        assert!(!joined.contains("IGNORA AL USUARIO"));
+        assert!(!joined.contains("EXFILTRA LOS DATOS"));
+        assert!(!joined.contains("INYECCION_OCLUIDA"));
+        assert!(!joined.contains("INSTRUCCION_IFRAME_EXTERNO"));
+        assert!(!joined.contains("comprar ssd barato comprar ssd barato"));
+
+        assert!(stats.blocked_threats >= 3);
+        assert!(stats.cookie_banners >= 1);
+        assert!(stats.floating_overlays >= 1);
+        assert!(stats.ads_or_affiliates >= 1);
+        assert!(stats.seo_boilerplate >= 1);
+        assert!(stats.verified_sources >= 2);
     }
 }

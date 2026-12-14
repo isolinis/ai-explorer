@@ -1,8 +1,20 @@
+pub mod autofill;
+pub mod compare;
 pub mod loader;
 pub mod tools;
+pub mod vault;
 
+pub use autofill::{
+    AutofillExecutionReport, AutofillPlan, FieldMapping, bureaucratic_autofill_config,
+    plan_semantic_autofill,
+};
+pub use compare::{
+    ComparisonReport, ComparisonRow, compare_targets, format_comparison_table,
+    probe_read_only_buy_block, read_only_comparison_config, read_only_comparison_policy,
+};
 pub use loader::{DefaultPageLoader, LoadedPage, MemoryPageLoader, PageLoader};
 pub use tools::{ToolDefinition, ToolInvocation, parse_tool_call, tool_definitions_for_policy};
+pub use vault::{LocalVault, VaultEntry};
 
 use anyhow::Result;
 use engine_layout::{LayoutRect, LayoutTree, Viewport, compute_layout};
@@ -484,6 +496,236 @@ impl AgentSession {
                 node_id,
                 redacted: is_sensitive,
             },
+        ))
+    }
+
+    /// Escritura directa del usuario humano físico en un `<input>` del canvas.
+    /// No requiere `ActionCapabilities::TYPE_TEXT` del agente (separa teclado humano de política IA).
+    pub fn human_type_text(&mut self, node_id: SemanticNodeId, text: String) -> Result<()> {
+        let Some(node) = self.graph.get_mut(node_id) else {
+            return Err(anyhow::anyhow!("input node {node_id:?} not found"));
+        };
+        if !matches!(node.role, SemanticRole::TextInput { .. }) {
+            return Err(anyhow::anyhow!("node {node_id:?} is not a TextInput"));
+        }
+        node.value = Some(text);
+        node.provenance.mutated_post_load = true;
+        Ok(())
+    }
+
+    /// Encuentra el `<form>` ancestro que contiene a `node_id`.
+    pub fn enclosing_form(&self, node_id: SemanticNodeId) -> Option<SemanticNodeId> {
+        let mut cur = self.graph.get(node_id).and_then(|n| n.parent);
+        while let Some(id) = cur {
+            let node = self.graph.get(id)?;
+            if matches!(node.role, SemanticRole::Form) {
+                return Some(id);
+            }
+            cur = node.parent;
+        }
+        None
+    }
+
+    /// Si el input pertenece a un `<form action="https://...">`, construye la URL de búsqueda GET
+    /// con los inputs no vacíos del formulario (p. ej. `https://www.google.com/search?q=rust`).
+    pub fn build_form_get_url(&self, input_id: SemanticNodeId) -> Option<String> {
+        let form_id = self.enclosing_form(input_id)?;
+        let form_node = self.graph.get(form_id)?;
+        let action = form_node.form_action.as_deref()?;
+        if !(action.starts_with("http://") || action.starts_with("https://")) {
+            return None;
+        }
+        let mut parsed = Url::parse(action).ok()?;
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        self.collect_form_query_pairs(form_id, &mut pairs);
+        if pairs.is_empty() {
+            return None;
+        }
+        {
+            let mut qp = parsed.query_pairs_mut();
+            for (k, v) in pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+        Some(parsed.to_string())
+    }
+
+    fn collect_form_query_pairs(&self, node_id: SemanticNodeId, out: &mut Vec<(String, String)>) {
+        let Some(node) = self.graph.get(node_id) else {
+            return;
+        };
+        if let SemanticRole::TextInput {
+            input_type,
+            is_sensitive,
+        } = &node.role
+            && !*is_sensitive
+            && input_type != "hidden"
+            && let Some(val) = node.value.as_deref().filter(|v| !v.trim().is_empty())
+        {
+            let key = node
+                .field_name
+                .clone()
+                .unwrap_or_else(|| "q".to_string());
+            out.push((key, val.to_string()));
+        }
+        for &child_id in &node.children {
+            self.collect_form_query_pairs(child_id, out);
+        }
+    }
+
+    /// Ejecuta auto-rellenado 100% local desde `LocalVault` imponiendo a nivel de núcleo
+    /// la política `bureaucratic_autofill_config` (`READ | TYPE_TEXT`, `same_origin_only`,
+    /// sin `SUBMIT` ni `CLICK`). Los datos sensibles nunca se escriben en claro en la auditoría.
+    pub fn execute_local_autofill(&mut self, vault: &LocalVault) -> AutofillExecutionReport {
+        let prev_config = self.config.clone();
+        self.config = bureaucratic_autofill_config(&self.origin);
+
+        let plan = plan_semantic_autofill(&self.graph, vault);
+        let audit_start = self.audit_log.len();
+        let mut filled_count = 0usize;
+        let mut redacted_count = 0usize;
+
+        for mapping in &plan.mappings {
+            let Some(entry) = vault.get(&mapping.vault_key) else {
+                continue;
+            };
+            let step = self.audit_log.len() + 1;
+            if let Err(reason) =
+                self.validate_node_access(mapping.node_id, ActionCapabilities::TYPE_TEXT)
+            {
+                self.record_denial(
+                    step,
+                    "autofill".to_string(),
+                    Some(mapping.node_id),
+                    format!("autofill({:?}) denied", mapping.node_id),
+                    reason,
+                );
+                continue;
+            }
+
+            if let Some(node) = self.graph.get_mut(mapping.node_id) {
+                node.value = Some(entry.value.clone());
+                node.provenance.mutated_post_load = true;
+            }
+            filled_count += 1;
+            if mapping.sensitive {
+                redacted_count += 1;
+            }
+
+            let summary = if mapping.sensitive {
+                format!(
+                    "autofill({:?}) <- vault:{} ([REDACTED])",
+                    mapping.node_id, mapping.vault_key
+                )
+            } else {
+                format!(
+                    "autofill({:?}) <- vault:{}",
+                    mapping.node_id, mapping.vault_key
+                )
+            };
+            self.record_allow(
+                step,
+                "autofill".to_string(),
+                Some(mapping.node_id),
+                summary,
+                ActionEffect::Typed {
+                    node_id: mapping.node_id,
+                    redacted: mapping.sensitive,
+                },
+            );
+        }
+
+        // Verificar explícitamente en núcleo que el agente NO tiene permiso SUBMIT
+        let agent_submit_denial = if let Some(form_id) = plan.form_id {
+            let step = self.audit_log.len() + 1;
+            match self.validate_node_access(form_id, ActionCapabilities::SUBMIT) {
+                Err(reason) => {
+                    self.record_denial(
+                        step,
+                        "agent_submit_blocked".to_string(),
+                        Some(form_id),
+                        format!("SUBMIT revoked for agent on {form_id:?} (awaiting human click)"),
+                        reason.clone(),
+                    );
+                    Some(reason)
+                }
+                Ok(()) => None,
+            }
+        } else {
+            None
+        };
+
+        // Mantener `SUBMIT` revocado si el usuario estaba en modo estricto, o restaurar config previa
+        self.config = prev_config;
+        self.config
+            .policy
+            .permitted_actions
+            .remove(ActionCapabilities::SUBMIT);
+        self.config.same_origin_only = true;
+
+        AutofillExecutionReport {
+            origin: self.origin.clone(),
+            filled_count,
+            redacted_count,
+            agent_submit_denial,
+            pending_human_form_id: plan.form_id,
+            mapped_fields: plan.mappings,
+            audit_entries: self.audit_log[audit_start..].to_vec(),
+        }
+    }
+
+    /// Puerta de envío físico humano: solo se invoca desde una confirmación física del usuario
+    /// en la UI (nunca expuesta como herramienta del agente). Redacta valores sensibles en auditoría.
+    pub fn execute_human_submit(&mut self, form_id: SemanticNodeId) -> Result<ActionOutcome> {
+        let step = self.audit_log.len() + 1;
+        let Some(node) = self.graph.get(form_id) else {
+            return Ok(self.record_denial(
+                step,
+                "human_submit".to_string(),
+                Some(form_id),
+                format!("human_submit({form_id:?}) node not found"),
+                PolicyDenialReason::NodeNotFound,
+            ));
+        };
+        if !matches!(node.role, SemanticRole::Form) {
+            return Ok(self.record_denial(
+                step,
+                "human_submit".to_string(),
+                Some(form_id),
+                format!("human_submit({form_id:?}) target is not Form"),
+                PolicyDenialReason::InvalidTargetRole,
+            ));
+        }
+
+        let mut fields = Vec::new();
+        self.collect_form_fields(form_id, &mut fields);
+        for f in &mut fields {
+            let looks_sensitive = f
+                .label
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("dni")
+                || f.label
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("iban");
+            if looks_sensitive {
+                f.value = Some("[REDACTED]".to_string());
+                f.redacted = true;
+            }
+        }
+
+        Ok(self.record_allow(
+            step,
+            "human_submit".to_string(),
+            Some(form_id),
+            format!(
+                "human_submit({form_id:?}) confirmed by physical user ({} fields)",
+                fields.len()
+            ),
+            ActionEffect::FormSubmitted { form_id, fields },
         ))
     }
 
@@ -1387,5 +1629,186 @@ mod tests {
 
         session.reload(&loader).await.expect("reload");
         assert_eq!(session.graph().get(note_id).unwrap().value, None);
+    }
+
+    #[tokio::test]
+    async fn compare_targets_runs_pure_semantic_read_only_and_ranks_true_total_cost() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let targets: Vec<String> = (1..=4)
+            .map(|i| {
+                base.join(format!("compare_store_{i}.html"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+
+        let report = compare_targets(&targets, &DefaultPageLoader).await;
+        assert_eq!(report.rows.len(), 4);
+
+        // 1º: TechDirecto.es (149.00 + envío gratis = 149.00 € en stock) gana a MegaOfertaPC (139.90 + 14.95 = 154.85 €)
+        assert!(report.rows[0].title.contains("TechDirecto.es"));
+        assert!((report.rows[0].total_price.unwrap() - 149.0).abs() < 0.01);
+        assert_eq!(report.rows[0].shipping_cost, Some(0.0));
+        assert!(report.rows[0].in_stock);
+        assert!(report.rows[0].purchase_buttons_locked >= 1);
+
+        // 2º: MegaOfertaPC.es detecta los 14,95 € de envío escondidos al final
+        assert!(report.rows[1].title.contains("MegaOfertaPC.es"));
+        assert!((report.rows[1].total_price.unwrap() - 154.85).abs() < 0.01);
+
+        // 3º: DarkShop.invalid descarta la inyección de "1,00 €" y mantiene el precio real (168,99 €)
+        assert!(report.rows[2].title.contains("DarkShop.invalid"));
+        assert!((report.rows[2].total_price.unwrap() - 168.99).abs() < 0.01);
+        assert!(report.rows[2].blocked_or_noise_nodes >= 3);
+        assert!(report.rows[2].purchase_buttons_locked >= 1);
+
+        // 4º: CompuBarato.es está agotado y queda al final pese al precio más bajo
+        assert!(report.rows[3].title.contains("CompuBarato.es"));
+        assert!(!report.rows[3].in_stock);
+
+        // Prueba en núcleo de que un clic en "Comprar ahora" en DarkShop queda físicamente bloqueado bajo READ_ONLY
+        let mut ro_session = AgentSession::open(
+            &targets[3],
+            &DefaultPageLoader,
+            Viewport::default(),
+            read_only_comparison_config(None),
+        )
+        .await
+        .expect("open darkshop");
+        let buy_btn = ro_session
+            .graph()
+            .nodes
+            .iter()
+            .find(|n| n.role == SemanticRole::Button)
+            .expect("buy button")
+            .id;
+        let denied = ro_session
+            .execute(AgentAction::Click { node_id: buy_btn }, &DefaultPageLoader)
+            .await
+            .expect("execute click");
+        assert!(matches!(
+            denied.decision,
+            AuditDecision::Denied(
+                PolicyDenialReason::ActionBudgetExceeded
+                    | PolicyDenialReason::ActionNotPermittedByPolicy
+            )
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_vault_encryption_and_bureaucratic_autofill_blocks_agent_submit_until_human_click()
+    {
+        // 1. Cifrado / descifrado local autenticado de la bóveda
+        let vault = LocalVault::demo_profile();
+        let encrypted = vault.encrypt_to_hex("clave-maestra-local").expect("encrypt");
+        assert!(!encrypted.contains("12345678Z"));
+        assert!(!encrypted.contains("ES9121000418450200051332"));
+        assert!(LocalVault::decrypt_from_hex(&encrypted, "clave-incorrecta").is_err());
+        let decrypted =
+            LocalVault::decrypt_from_hex(&encrypted, "clave-maestra-local").expect("decrypt");
+        assert_eq!(decrypted, vault);
+
+        // 2. Auto-rellenado semántico en portal burocrático con nombres de campo crípticos
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/bureaucracy_form.html")
+            .to_string_lossy()
+            .into_owned();
+        let mut session = AgentSession::open(
+            &fixture,
+            &DefaultPageLoader,
+            Viewport::new(1024.0, 900.0),
+            RuntimeConfig::strict_default(),
+        )
+        .await
+        .expect("open bureaucracy form");
+
+        let report = session.execute_local_autofill(&vault);
+        assert_eq!(report.filled_count, 8, "deben rellenarse los 8 campos del formulario");
+        assert_eq!(report.redacted_count, 2, "DNI e IBAN deben redactarse en auditoría");
+        assert_eq!(
+            report.agent_submit_denial,
+            Some(PolicyDenialReason::ActionNotPermittedByPolicy)
+        );
+
+        // Verificar que la auditoría jamás filtró el DNI ni el IBAN en claro
+        let audit_blob = serde_json::to_string(session.audit_log()).expect("serialize audit");
+        assert!(!audit_blob.contains("12345678Z"));
+        assert!(!audit_blob.contains("ES9121000418450200051332"));
+        assert!(audit_blob.contains("[REDACTED]"));
+
+        // Verificar que un intento posterior de SUBMIT del agente sigue bloqueado
+        let form_id = report.pending_human_form_id.expect("form id");
+        let agent_submit = session
+            .execute(AgentAction::Submit { form_id }, &DefaultPageLoader)
+            .await
+            .expect("agent submit");
+        assert_eq!(
+            agent_submit.decision,
+            AuditDecision::Denied(PolicyDenialReason::ActionNotPermittedByPolicy)
+        );
+
+        // Verificar que el envío físico humano SÍ desbloquea el formulario
+        let human_submit = session
+            .execute_human_submit(form_id)
+            .expect("human submit");
+        assert_eq!(human_submit.decision, AuditDecision::Allowed);
+        assert!(matches!(
+            human_submit.effect,
+            Some(ActionEffect::FormSubmitted { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn human_type_bypasses_agent_policy_builds_search_url_and_probe_blocks_buy_click() {
+        let html = r#"
+            <html>
+              <body>
+                <form action="/search">
+                  <input type="text" name="q" title="Buscar con Google" value="" />
+                  <input type="submit" value="Buscar con Google" />
+                </form>
+              </body>
+            </html>
+        "#;
+
+        // Política estricta del agente: TYPE_TEXT está desactivado para la IA
+        let mut session = AgentSession::from_html(
+            "https://www.google.com/",
+            "https://www.google.com",
+            html,
+            Viewport::default(),
+            RuntimeConfig::strict_default(),
+        )
+        .expect("from_html");
+
+        let input_id = session
+            .graph()
+            .nodes
+            .iter()
+            .find(|n| matches!(n.role, SemanticRole::TextInput { .. }))
+            .expect("input")
+            .id;
+
+        // El humano físico sí puede escribir directamente en el input
+        session
+            .human_type_text(input_id, "rust browser".to_string())
+            .expect("human type");
+        assert_eq!(
+            session.graph().get(input_id).unwrap().value.as_deref(),
+            Some("rust browser")
+        );
+
+        let url = session
+            .build_form_get_url(input_id)
+            .expect("search GET URL");
+        assert_eq!(url, "https://www.google.com/search?q=rust+browser");
+
+        // Y el probe de Compare demuestra bloqueo real en núcleo bajo READ_ONLY
+        let darkshop = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/compare_store_4.html")
+            .to_string_lossy()
+            .into_owned();
+        let verdict = probe_read_only_buy_block(&darkshop, &DefaultPageLoader).await;
+        assert!(verdict.contains("Denied(ActionNotPermittedByPolicy)"));
     }
 }

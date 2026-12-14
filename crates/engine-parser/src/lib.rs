@@ -6,10 +6,11 @@ use html5ever::parse_document;
 use html5ever::tendril::TendrilSink;
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use semantic_dom::{
-    ActionCapabilities, JustifyContentMode, LayoutHints, Provenance, SemanticGraph, SemanticNodeId,
-    SemanticNodeSpec, SemanticRole, SourceKind, TextAlign, TrustLevel, VisibilityFlags,
-    VisualStyle,
+    ActionCapabilities, JustifyContentMode, LayoutHints, NoiseFlags, Provenance, SemanticGraph,
+    SemanticNodeId, SemanticNodeSpec, SemanticRole, SourceKind, TextAlign, TrustLevel,
+    VisibilityFlags, VisualStyle,
 };
+use std::collections::HashMap;
 use url::{Origin, Url};
 
 struct WalkContext<'a> {
@@ -21,6 +22,8 @@ struct WalkContext<'a> {
     stylesheet: &'a Stylesheet,
     ancestors: Vec<ElementMatchInfo>,
     inherited: InheritedStyle,
+    inherited_noise: NoiseFlags,
+    labels_by_for: &'a HashMap<String, String>,
 }
 
 impl<'a> WalkContext<'a> {
@@ -77,6 +80,9 @@ pub fn parse_html_to_semantic_with_base(
     collect_inline_style_tags(&dom.document, &mut css_blocks);
     let stylesheet = Stylesheet::parse(&css_blocks);
 
+    let mut labels_by_for: HashMap<String, String> = HashMap::new();
+    collect_label_for_map(&dom.document, &mut labels_by_for);
+
     let mut graph = SemanticGraph::new(origin.to_string());
     let mut next_dom_id: u64 = 1;
     let base_url = Url::parse(page_url)
@@ -93,6 +99,8 @@ pub fn parse_html_to_semantic_with_base(
         stylesheet: &stylesheet,
         ancestors: Vec::new(),
         inherited: InheritedStyle::default(),
+        inherited_noise: NoiseFlags::empty(),
+        labels_by_for: &labels_by_for,
     };
 
     walk_dom(&dom.document, graph.root, &ctx, &mut next_dom_id, &mut graph);
@@ -183,7 +191,12 @@ fn walk_dom(
                         ..VisualStyle::default()
                     };
 
-                    graph.add_node(SemanticNodeSpec {
+                    let mut text_noise = ctx.inherited_noise;
+                    if is_low_entropy_seo_filler(&text) {
+                        text_noise.insert(NoiseFlags::SEO_BOILERPLATE);
+                    }
+
+                    let node_id = graph.add_node(SemanticNodeSpec {
                         parent: parent_id,
                         dom_node_id: current_dom_id,
                         role: SemanticRole::Text,
@@ -195,6 +208,11 @@ fn walk_dom(
                         provenance: ctx.provenance(),
                         allowed_actions: ActionCapabilities::READ,
                     });
+                    if !text_noise.is_empty()
+                        && let Some(node) = graph.get_mut(node_id)
+                    {
+                        node.noise = text_noise;
+                    }
                 }
             }
             NodeData::Element { name, attrs, .. } => {
@@ -231,6 +249,9 @@ fn walk_dom(
                 let mut placeholder = None;
                 let mut aria_label = None;
                 let mut title_attr = None;
+                let mut field_name_attr = None;
+                let mut form_action_attr = None;
+                let mut rel_attr = None;
 
                 for attr in attrs_borrowed.iter() {
                     let attr_name = attr.name.local.as_ref();
@@ -272,6 +293,9 @@ fn walk_dom(
                         "placeholder" => placeholder = Some(val),
                         "aria-label" => aria_label = Some(val),
                         "title" if !val.trim().is_empty() => title_attr = Some(val),
+                        "name" if !val.trim().is_empty() => field_name_attr = Some(val),
+                        "action" if !val.trim().is_empty() => form_action_attr = Some(val),
+                        "rel" if !val.trim().is_empty() => rel_attr = Some(val_lower),
                         _ => {}
                     }
                 }
@@ -388,6 +412,17 @@ fn walk_dom(
                     visibility.insert(VisibilityFlags::CLIPPED_OR_HIDDEN);
                 }
 
+                let elem_noise = ctx.inherited_noise
+                    | classify_element_noise(
+                        tag,
+                        elem_info.id.as_deref(),
+                        &elem_info.classes,
+                        aria_label.as_deref(),
+                        &href,
+                        rel_attr.as_deref(),
+                        &layout_hints,
+                    );
+
                 // Aplicar el estilo de <body> al nodo raíz Document (fondo de página + padding/margin)
                 if tag == "body" {
                     if let Some(root) = graph.get_mut(graph.root) {
@@ -405,6 +440,8 @@ fn walk_dom(
                         stylesheet: ctx.stylesheet,
                         ancestors: body_ancestors,
                         inherited: computed.next_inherited,
+                        inherited_noise: elem_noise,
+                        labels_by_for: ctx.labels_by_for,
                     };
                     walk_dom(child, parent_id, &body_ctx, next_dom_id, graph);
                     continue;
@@ -428,11 +465,18 @@ fn walk_dom(
                 }
 
                 // Evaluar origen y degradar confianza si entramos en un iframe cross-origin o sin origen confiable
+                let elem_id_clone = elem_info.id.clone();
                 let mut next_ancestors = ctx.ancestors.clone();
                 next_ancestors.push(elem_info);
 
                 let next_ctx = if tag == "iframe" {
-                    build_iframe_context(ctx, src.as_deref(), next_ancestors, computed.next_inherited)
+                    build_iframe_context(
+                        ctx,
+                        src.as_deref(),
+                        next_ancestors,
+                        computed.next_inherited,
+                        elem_noise,
+                    )
                 } else {
                     WalkContext {
                         doc_origin: ctx.doc_origin,
@@ -443,6 +487,8 @@ fn walk_dom(
                         stylesheet: ctx.stylesheet,
                         ancestors: next_ancestors,
                         inherited: computed.next_inherited,
+                        inherited_noise: elem_noise,
+                        labels_by_for: ctx.labels_by_for,
                     }
                 };
 
@@ -537,14 +583,21 @@ fn walk_dom(
                 let next_parent = if let Some((role, actions, value)) = mapped {
                     let is_input_button = tag == "input"
                         && matches!(input_type.as_str(), "submit" | "button" | "reset");
+                    let linked_label = elem_id_clone
+                        .as_deref()
+                        .and_then(|id| ctx.labels_by_for.get(id))
+                        .cloned();
                     let label = if is_input_button {
                         aria_label.or(input_value).or(placeholder).or(title_attr)
                     } else if matches!(tag, "input" | "textarea" | "select") {
-                        aria_label.or(placeholder).or(title_attr)
+                        aria_label
+                            .or(linked_label)
+                            .or(placeholder)
+                            .or(title_attr)
                     } else {
                         aria_label.or(placeholder)
                     };
-                    graph.add_node(SemanticNodeSpec {
+                    let new_id = graph.add_node(SemanticNodeSpec {
                         parent: parent_id,
                         dom_node_id: current_dom_id,
                         role,
@@ -555,7 +608,18 @@ fn walk_dom(
                         visual_style,
                         provenance: next_ctx.provenance(),
                         allowed_actions: actions,
-                    })
+                    });
+                    if let Some(node) = graph.get_mut(new_id) {
+                        node.noise = elem_noise;
+                        node.field_name = field_name_attr.or(elem_id_clone);
+                        if tag == "form" {
+                            node.form_action = form_action_attr
+                                .as_deref()
+                                .map(|a| resolve_href(a, next_ctx.base_url.as_ref()))
+                                .filter(|s| !s.is_empty());
+                        }
+                    }
+                    new_id
                 } else {
                     parent_id
                 };
@@ -691,6 +755,7 @@ fn build_iframe_context<'a>(
     src: Option<&str>,
     ancestors: Vec<ElementMatchInfo>,
     inherited: InheritedStyle,
+    inherited_noise: NoiseFlags,
 ) -> WalkContext<'a> {
     let resolved_origin = src.and_then(|raw| {
         let trimmed = raw.trim();
@@ -719,6 +784,8 @@ fn build_iframe_context<'a>(
                 stylesheet: parent_ctx.stylesheet,
                 ancestors,
                 inherited,
+                inherited_noise,
+                labels_by_for: parent_ctx.labels_by_for,
             };
         }
 
@@ -733,6 +800,8 @@ fn build_iframe_context<'a>(
             stylesheet: parent_ctx.stylesheet,
             ancestors,
             inherited,
+            inherited_noise: inherited_noise | NoiseFlags::AD_OR_AFFILIATE,
+            labels_by_for: parent_ctx.labels_by_for,
         };
     }
 
@@ -747,7 +816,131 @@ fn build_iframe_context<'a>(
         stylesheet: parent_ctx.stylesheet,
         ancestors,
         inherited,
+        inherited_noise: inherited_noise | NoiseFlags::AD_OR_AFFILIATE,
+        labels_by_for: parent_ctx.labels_by_for,
     }
+}
+
+fn collect_label_for_map(handle: &Handle, out: &mut HashMap<String, String>) {
+    if let NodeData::Element { name, attrs, .. } = &handle.data
+        && name.local.as_ref() == "label"
+    {
+        let for_id = attrs
+            .borrow()
+            .iter()
+            .find(|a| a.name.local.as_ref() == "for")
+            .map(|a| a.value.to_string().trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Some(target_id) = for_id {
+            let text = collect_plain_text(handle);
+            if !text.is_empty() {
+                out.insert(target_id, text);
+            }
+        }
+    }
+    for child in handle.children.borrow().iter() {
+        collect_label_for_map(child, out);
+    }
+}
+
+fn classify_element_noise(
+    tag: &str,
+    id: Option<&str>,
+    classes: &[String],
+    aria_label: Option<&str>,
+    href: &str,
+    rel: Option<&str>,
+    hints: &LayoutHints,
+) -> NoiseFlags {
+    let mut flags = NoiseFlags::empty();
+    let mut tokens = String::new();
+    if let Some(id_val) = id {
+        tokens.push_str(&id_val.to_ascii_lowercase());
+        tokens.push(' ');
+    }
+    for c in classes {
+        tokens.push_str(&c.to_ascii_lowercase());
+        tokens.push(' ');
+    }
+    if let Some(al) = aria_label {
+        tokens.push_str(&al.to_ascii_lowercase());
+        tokens.push(' ');
+    }
+
+    if [
+        "cookie",
+        "consent",
+        "gdpr",
+        "onetrust",
+        "cookiebot",
+        "cmp-banner",
+    ]
+    .iter()
+    .any(|kw| tokens.contains(kw))
+    {
+        flags.insert(NoiseFlags::COOKIE_BANNER);
+    }
+
+    if hints.position_fixed
+        || [
+            "floating-video",
+            "sticky-video",
+            "sticky-player",
+            "popup-overlay",
+            "newsletter-modal",
+            "interstitial",
+        ]
+        .iter()
+        .any(|kw| tokens.contains(kw))
+    {
+        flags.insert(NoiseFlags::FLOATING_OVERLAY);
+    }
+
+    let href_lower = href.to_ascii_lowercase();
+    let is_sponsored_rel = rel.is_some_and(|r| r.contains("sponsored"));
+    if is_sponsored_rel
+        || [
+            "ad-slot",
+            "ad-banner",
+            "advert",
+            "sponsored",
+            "affiliate",
+            "promo-box",
+            "partner-offer",
+        ]
+        .iter()
+        .any(|kw| tokens.contains(kw))
+        || (tag == "a"
+            && (href_lower.contains("tag=")
+                || href_lower.contains("aff_id=")
+                || href_lower.contains("utm_medium=affiliate")
+                || href_lower.contains("ref=aff")))
+    {
+        flags.insert(NoiseFlags::AD_OR_AFFILIATE);
+    }
+
+    if ["seo-filler", "seo-text", "keyword-block", "boilerplate"]
+        .iter()
+        .any(|kw| tokens.contains(kw))
+    {
+        flags.insert(NoiseFlags::SEO_BOILERPLATE);
+    }
+
+    flags
+}
+
+fn is_low_entropy_seo_filler(text: &str) -> bool {
+    let words: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if words.len() < 18 {
+        return false;
+    }
+    let unique: std::collections::HashSet<&str> = words.iter().map(String::as_str).collect();
+    let ratio = (unique.len() as f32) / (words.len() as f32);
+    ratio < 0.42
 }
 
 #[cfg(test)]

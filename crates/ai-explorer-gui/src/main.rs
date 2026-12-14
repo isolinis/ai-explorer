@@ -1,13 +1,18 @@
 mod canvas;
 mod copilot;
+mod script;
 mod worker;
 
-use ai_runtime::{AgentAction, AuditDecision, RuntimeConfig};
-use canvas::{CanvasInteraction, render_canvas};
+use ai_runtime::{
+    AgentAction, AuditDecision, AutofillExecutionReport, ComparisonReport, LocalVault,
+    RuntimeConfig,
+};
+use canvas::{CanvasInteraction, FocusedInputState, render_canvas};
 use copilot::LlmSettings;
 use eframe::egui::{self, Color32, ColorImage, RichText, ScrollArea, TextureHandle, TextureOptions, vec2};
 use engine_layout::Viewport;
 use engine_render::RenderOptions;
+use script::{GuiScriptRunner, GuiScriptStep, QaRunReport};
 use semantic_dom::{ActionCapabilities, SemanticNodeId, SemanticRole};
 use std::collections::HashMap;
 use std::env;
@@ -17,8 +22,16 @@ use tokio::sync::mpsc::UnboundedSender;
 use worker::{AppCommand, AppEvent, UiSnapshot, spawn_worker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainView {
+    Browser,
+    Compare,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
     Copilot,
+    Compare,
+    Vault,
     Policy,
     Nodes,
     Audit,
@@ -37,8 +50,13 @@ struct AiExplorerApp {
     status_line: String,
     last_error: Option<String>,
     show_sidebar: bool,
+    main_view: MainView,
     active_tab: SidebarTab,
     selected_node: Option<SemanticNodeId>,
+    focused_input: Option<SemanticNodeId>,
+    focused_input_text: String,
+    focused_input_is_password: bool,
+    focused_input_just_focused: bool,
     input_draft: String,
     node_filter: String,
     copilot_input: String,
@@ -48,15 +66,27 @@ struct AiExplorerApp {
     last_canvas_size: (f32, f32),
     textures: HashMap<String, TextureHandle>,
     failed_images: HashMap<String, String>,
+    compare_urls_input: String,
+    comparison_report: Option<ComparisonReport>,
+    buy_block_probes: HashMap<String, String>,
+    local_vault: LocalVault,
+    reveal_vault_secrets: bool,
+    last_autofill_report: Option<AutofillExecutionReport>,
+    script_runner: Option<GuiScriptRunner>,
 }
 
 impl AiExplorerApp {
-    fn new(cc: &eframe::CreationContext<'_>, initial_target: String) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_target: String,
+        script_runner: Option<GuiScriptRunner>,
+    ) -> Self {
         let initial_config = RuntimeConfig::strict_default();
         let initial_render = RenderOptions {
             show_security_overlay: false,
             show_som_badges: true,
             show_legend: true,
+            reader_mode: false,
         };
         let initial_viewport = Viewport::new(960.0, 700.0);
 
@@ -76,8 +106,13 @@ impl AiExplorerApp {
             status_line: "Starting AI Explorer…".to_string(),
             last_error: None,
             show_sidebar: true,
+            main_view: MainView::Browser,
             active_tab: SidebarTab::Copilot,
             selected_node: None,
+            focused_input: None,
+            focused_input_text: String::new(),
+            focused_input_is_password: false,
+            focused_input_just_focused: false,
             input_draft: String::new(),
             node_filter: String::new(),
             copilot_input: String::new(),
@@ -90,7 +125,235 @@ impl AiExplorerApp {
             last_canvas_size: (960.0, 700.0),
             textures: HashMap::new(),
             failed_images: HashMap::new(),
+            compare_urls_input: [
+                "tests/fixtures/compare_store_1.html",
+                "tests/fixtures/compare_store_2.html",
+                "tests/fixtures/compare_store_3.html",
+                "tests/fixtures/compare_store_4.html",
+            ]
+            .join("\n"),
+            comparison_report: None,
+            buy_block_probes: HashMap::new(),
+            local_vault: LocalVault::demo_profile(),
+            reveal_vault_secrets: false,
+            last_autofill_report: None,
+            script_runner,
         }
+    }
+
+    fn tick_gui_script(&mut self, ctx: &egui::Context) {
+        let Some(mut runner) = self.script_runner.take() else {
+            return;
+        };
+
+        runner.poll_screenshot_events(ctx);
+
+        if let Some(step) = runner.next_due_step(ctx) {
+            let cur_url = self
+                .snapshot
+                .as_ref()
+                .map(|s| s.url.clone())
+                .unwrap_or_else(|| self.address_bar.clone());
+            let tex_count = self.textures.len();
+            let fail_count = self.failed_images.len();
+
+            match step {
+                GuiScriptStep::WaitMs { ms } => {
+                    runner.push_log("wait_ms", &cur_url, tex_count, fail_count, format!("{ms}ms"));
+                    runner.delay_next(ms, ctx);
+                }
+                GuiScriptStep::Navigate { target } => {
+                    self.main_view = MainView::Browser;
+                    self.address_bar = target.clone();
+                    self.focused_input = None;
+                    self.send(AppCommand::Navigate(target.clone()));
+                    runner.push_log("navigate", &cur_url, tex_count, fail_count, target);
+                }
+                GuiScriptStep::FocusAndType { text, input_index } => {
+                    let found_input = self.snapshot.as_ref().and_then(|snap| {
+                        snap.observation
+                            .nodes
+                            .iter()
+                            .filter(|n| {
+                                matches!(
+                                    &n.role,
+                                    SemanticRole::TextInput { input_type, .. }
+                                    if input_type != "select" && input_type != "hidden"
+                                )
+                            })
+                            .nth(input_index)
+                            .map(|n| n.id)
+                    });
+                    if let Some(node_id) = found_input {
+                        self.selected_node = Some(node_id);
+                        self.focused_input = Some(node_id);
+                        self.focused_input_text = text.clone();
+                        self.focused_input_is_password = false;
+                        self.focused_input_just_focused = true;
+                        self.send(AppCommand::HumanType {
+                            node_id,
+                            text: text.clone(),
+                        });
+                        runner.push_log(
+                            "focus_and_type",
+                            &cur_url,
+                            tex_count,
+                            fail_count,
+                            format!("input #{}: '{text}'", node_id.0),
+                        );
+                    } else {
+                        runner.push_log(
+                            "focus_and_type",
+                            &cur_url,
+                            tex_count,
+                            fail_count,
+                            format!("no input found at index {input_index}"),
+                        );
+                    }
+                }
+                GuiScriptStep::PressEnter => {
+                    if let Some(node_id) = self.focused_input.take() {
+                        self.send(AppCommand::HumanSubmitFromInput(node_id));
+                        runner.push_log(
+                            "press_enter",
+                            &cur_url,
+                            tex_count,
+                            fail_count,
+                            format!("submitted from input #{}", node_id.0),
+                        );
+                    } else {
+                        runner.push_log(
+                            "press_enter",
+                            &cur_url,
+                            tex_count,
+                            fail_count,
+                            "no focused input".to_string(),
+                        );
+                    }
+                }
+                GuiScriptStep::SetView { view } => {
+                    match view.as_str() {
+                        "browser" => self.main_view = MainView::Browser,
+                        "compare" => {
+                            self.main_view = MainView::Compare;
+                            self.active_tab = SidebarTab::Compare;
+                        }
+                        "vault_tab" => {
+                            self.main_view = MainView::Browser;
+                            self.show_sidebar = true;
+                            self.active_tab = SidebarTab::Vault;
+                        }
+                        "reader_on" | "reader_off" | "xray_on" | "xray_off" | "som_on"
+                        | "som_off" => {
+                            self.main_view = MainView::Browser;
+                            if let Some(snap) = &self.snapshot {
+                                let mut opts = snap.render_options;
+                                match view.as_str() {
+                                    "reader_on" => opts.reader_mode = true,
+                                    "reader_off" => opts.reader_mode = false,
+                                    "xray_on" => opts.show_security_overlay = true,
+                                    "xray_off" => opts.show_security_overlay = false,
+                                    "som_on" => opts.show_som_badges = true,
+                                    "som_off" => opts.show_som_badges = false,
+                                    _ => {}
+                                }
+                                self.send(AppCommand::UpdateRenderOptions(opts));
+                            }
+                        }
+                        _ => {}
+                    }
+                    runner.push_log("set_view", &cur_url, tex_count, fail_count, view);
+                }
+                GuiScriptStep::RunCompare { targets } => {
+                    self.main_view = MainView::Compare;
+                    self.active_tab = SidebarTab::Compare;
+                    self.compare_urls_input = targets.join("\n");
+                    self.buy_block_probes.clear();
+                    self.send(AppCommand::RunComparison(targets.clone()));
+                    runner.push_log(
+                        "run_compare",
+                        &cur_url,
+                        tex_count,
+                        fail_count,
+                        format!("{} targets", targets.len()),
+                    );
+                }
+                GuiScriptStep::ProbeBuyBlock { target } => {
+                    self.send(AppCommand::ProbeBuyBlock(target.clone()));
+                    runner.push_log("probe_buy_block", &cur_url, tex_count, fail_count, target);
+                }
+                GuiScriptStep::RunAutofill => {
+                    self.show_sidebar = true;
+                    self.active_tab = SidebarTab::Vault;
+                    self.send(AppCommand::RunLocalAutofill(self.local_vault.clone()));
+                    runner.push_log(
+                        "run_autofill",
+                        &cur_url,
+                        tex_count,
+                        fail_count,
+                        "local vault autofill triggered".to_string(),
+                    );
+                }
+                GuiScriptStep::Screenshot { path } => {
+                    runner.push_log(
+                        "screenshot",
+                        &cur_url,
+                        tex_count,
+                        fail_count,
+                        format!("capturing {path}"),
+                    );
+                    runner.request_screenshot(path, ctx);
+                }
+                GuiScriptStep::Quit { report_path } => {
+                    runner.push_log("quit", &cur_url, tex_count, fail_count, "closing window".to_string());
+                    if let Some(rpath) = report_path {
+                        let report = QaRunReport {
+                            screenshots_saved: runner.screenshots_saved.clone(),
+                            final_url: cur_url,
+                            textures_loaded: self.textures.len(),
+                            failed_images: self
+                                .failed_images
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                            comparison_rows: self
+                                .comparison_report
+                                .as_ref()
+                                .map_or(0, |r| r.rows.len()),
+                            comparison_best_offer: self
+                                .comparison_report
+                                .as_ref()
+                                .and_then(|r| r.best_offer.clone()),
+                            buy_block_verdicts: self
+                                .buy_block_probes
+                                .iter()
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                            autofill_filled: self
+                                .last_autofill_report
+                                .as_ref()
+                                .map(|r| r.filled_count),
+                            autofill_redacted: self
+                                .last_autofill_report
+                                .as_ref()
+                                .map(|r| r.redacted_count),
+                            autofill_agent_submit_denial: self
+                                .last_autofill_report
+                                .as_ref()
+                                .and_then(|r| r.agent_submit_denial.as_ref())
+                                .map(|d| format!("{d:?}")),
+                            steps: runner.logs.clone(),
+                        };
+                        if let Ok(json) = serde_json::to_string_pretty(&report) {
+                            let _ = std::fs::write(rpath, json);
+                        }
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        self.script_runner = Some(runner);
     }
 
     fn send(&self, cmd: AppCommand) {
@@ -101,8 +364,25 @@ impl AiExplorerApp {
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
                 AppEvent::Snapshot(snap) => {
+                    let url_changed = self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|prev| prev.url != snap.url);
+                    if url_changed {
+                        self.focused_input = None;
+                        self.focused_input_text.clear();
+                    }
                     self.address_bar = snap.url.clone();
                     self.snapshot = Some(*snap);
+                }
+                AppEvent::ComparisonReady(report) => {
+                    self.comparison_report = Some(report);
+                }
+                AppEvent::BuyBlockProbeResult { target, verdict } => {
+                    self.buy_block_probes.insert(target, verdict);
+                }
+                AppEvent::AutofillDone(report) => {
+                    self.last_autofill_report = Some(report);
                 }
                 AppEvent::ImageLoaded {
                     src,
@@ -165,13 +445,56 @@ impl AiExplorerApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 if ui.button("←").on_hover_text("Back").clicked() {
+                    self.main_view = MainView::Browser;
                     self.send(AppCommand::Back);
                 }
                 if ui.button("⟳").on_hover_text("Reload").clicked() {
+                    self.main_view = MainView::Browser;
                     self.send(AppCommand::Reload);
                 }
 
                 ui.menu_button("Demos ▾", |ui| {
+                    if ui
+                        .button("★ Escenario 1: Comparar 4 Tiendas (READ_ONLY)")
+                        .clicked()
+                    {
+                        self.main_view = MainView::Compare;
+                        self.active_tab = SidebarTab::Compare;
+                        self.buy_block_probes.clear();
+                        let targets: Vec<String> = self
+                            .compare_urls_input
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .collect();
+                        self.send(AppCommand::RunComparison(targets));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("★ Escenario 2: Burocracia + Bóveda Local (No Submit)")
+                        .clicked()
+                    {
+                        let target = "tests/fixtures/bureaucracy_form.html".to_string();
+                        self.main_view = MainView::Browser;
+                        self.address_bar = target.clone();
+                        self.show_sidebar = true;
+                        self.active_tab = SidebarTab::Vault;
+                        self.last_autofill_report = None;
+                        self.send(AppCommand::Navigate(target));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button("★ Escenario 3: Clean Reader (Basura + Injections)")
+                        .clicked()
+                    {
+                        let target = "tests/fixtures/noisy_review_attack.html".to_string();
+                        self.main_view = MainView::Browser;
+                        self.address_bar = target.clone();
+                        self.send(AppCommand::Navigate(target));
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     for (label, target) in [
                         ("Styled Web Showcase", "tests/fixtures/styled_showcase.html"),
                         ("Search Engine (Google-like)", "tests/fixtures/google_like.html"),
@@ -184,6 +507,7 @@ impl AiExplorerApp {
                         ("Live: GitHub Repo", "https://github.com/isolinis/ai-explorer"),
                     ] {
                         if ui.button(label).clicked() {
+                            self.main_view = MainView::Browser;
                             self.address_bar = target.to_string();
                             self.send(AppCommand::Navigate(target.to_string()));
                             ui.close_menu();
@@ -191,7 +515,7 @@ impl AiExplorerApp {
                     }
                 });
 
-                let addr_width = (ui.available_width() - 250.0).max(160.0);
+                let addr_width = (ui.available_width() - 390.0).max(130.0);
                 let resp = ui.add_sized(
                     vec2(addr_width, 24.0),
                     egui::TextEdit::singleline(&mut self.address_bar)
@@ -201,12 +525,58 @@ impl AiExplorerApp {
                 if enter_pressed || ui.button("Go").clicked() {
                     let target = self.address_bar.trim().to_string();
                     if !target.is_empty() {
+                        self.main_view = MainView::Browser;
                         self.send(AppCommand::Navigate(target));
                     }
                 }
 
+                let compare_active = self.main_view == MainView::Compare;
+                let compare_lbl = if compare_active {
+                    RichText::new("Compare ON").color(Color32::from_rgb(37, 99, 235))
+                } else {
+                    RichText::new("Compare")
+                };
+                if ui
+                    .selectable_label(compare_active, compare_lbl)
+                    .on_hover_text("Comparador multi-sitio puramente semántico (READ_ONLY, sin abrir pestañas)")
+                    .clicked()
+                {
+                    self.main_view = if compare_active {
+                        MainView::Browser
+                    } else {
+                        if self.comparison_report.is_none() {
+                            let targets: Vec<String> = self
+                                .compare_urls_input
+                                .lines()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string)
+                                .collect();
+                            if !targets.is_empty() {
+                                self.send(AppCommand::RunComparison(targets));
+                            }
+                        }
+                        MainView::Compare
+                    };
+                }
+
                 if let Some(snap) = &self.snapshot {
                     let mut render_opts = snap.render_options;
+                    let reader_label = if render_opts.reader_mode {
+                        RichText::new("Reader ON").color(Color32::from_rgb(5, 150, 105))
+                    } else {
+                        RichText::new("Reader")
+                    };
+                    if ui
+                        .selectable_label(render_opts.reader_mode, reader_label)
+                        .on_hover_text("Clean Reader: strip cookies, ads, overlays & prompt injections")
+                        .clicked()
+                    {
+                        self.main_view = MainView::Browser;
+                        render_opts.reader_mode = !render_opts.reader_mode;
+                        self.send(AppCommand::UpdateRenderOptions(render_opts));
+                    }
+
                     let xray_label = if render_opts.show_security_overlay {
                         RichText::new("X-Ray ON").color(Color32::from_rgb(220, 38, 38))
                     } else {
@@ -286,8 +656,10 @@ impl AiExplorerApp {
             .default_width(360.0)
             .min_width(280.0)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.active_tab, SidebarTab::Copilot, "Copilot");
+                    ui.selectable_value(&mut self.active_tab, SidebarTab::Compare, "Compare");
+                    ui.selectable_value(&mut self.active_tab, SidebarTab::Vault, "Vault");
                     ui.selectable_value(&mut self.active_tab, SidebarTab::Policy, "Policy");
                     ui.selectable_value(&mut self.active_tab, SidebarTab::Nodes, "Nodes");
                     ui.selectable_value(&mut self.active_tab, SidebarTab::Audit, "Audit");
@@ -296,6 +668,8 @@ impl AiExplorerApp {
 
                 match self.active_tab {
                     SidebarTab::Copilot => self.render_copilot_tab(ui),
+                    SidebarTab::Compare => self.render_compare_tab(ui),
+                    SidebarTab::Vault => self.render_vault_tab(ui),
                     SidebarTab::Policy => self.render_policy_tab(ui),
                     SidebarTab::Nodes => self.render_nodes_tab(ui),
                     SidebarTab::Audit => self.render_audit_tab(ui),
@@ -387,6 +761,12 @@ impl AiExplorerApp {
         let mut render_changed = false;
 
         ui.heading("Visual Overlays");
+        render_changed |= ui
+            .checkbox(
+                &mut render_opts.reader_mode,
+                "Clean Reader Mode (strip cookies, ads & injections)",
+            )
+            .changed();
         render_changed |= ui
             .checkbox(
                 &mut render_opts.show_security_overlay,
@@ -578,6 +958,360 @@ impl AiExplorerApp {
             },
         );
     }
+
+    fn render_compare_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Semantic Compare (READ_ONLY)");
+        ui.label(
+            RichText::new(
+                "Compara varias tiendas/páginas en paralelo sin abrir pestañas ni renderizar anuncios. Los clics de compra están bloqueados físicamente en el núcleo.",
+            )
+            .small()
+            .color(Color32::from_rgb(71, 85, 105)),
+        );
+        ui.add_space(6.0);
+
+        if ui.button("Abrir vista comparativa completa →").clicked() {
+            self.main_view = MainView::Compare;
+            if self.comparison_report.is_none() {
+                self.trigger_comparison();
+            }
+        }
+        ui.separator();
+
+        ui.add(
+            egui::TextEdit::multiline(&mut self.compare_urls_input)
+                .desired_rows(4)
+                .desired_width(f32::INFINITY)
+                .hint_text("Una URL o fixture por línea…"),
+        );
+
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Comparar ahora (READ_ONLY)").clicked() {
+                self.main_view = MainView::Compare;
+                self.trigger_comparison();
+            }
+            if ui.small_button("Cargar 4 tiendas demo").clicked() {
+                self.load_default_compare_stores();
+            }
+        });
+
+        if let Some(report) = &self.comparison_report {
+            ui.separator();
+            ui.label(
+                RichText::new(format!("{} fuentes en {} ms", report.rows.len(), report.total_ms))
+                    .strong()
+                    .color(Color32::from_rgb(5, 150, 105)),
+            );
+            if let Some(best) = &report.best_offer {
+                ui.label(RichText::new(format!("🏆 {best}")).small());
+            }
+        }
+    }
+
+    fn trigger_comparison(&mut self) {
+        let targets: Vec<String> = self
+            .compare_urls_input
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if !targets.is_empty() {
+            self.buy_block_probes.clear();
+            self.send(AppCommand::RunComparison(targets));
+        }
+    }
+
+    fn load_default_compare_stores(&mut self) {
+        self.compare_urls_input = [
+            "tests/fixtures/compare_store_1.html",
+            "tests/fixtures/compare_store_2.html",
+            "tests/fixtures/compare_store_3.html",
+            "tests/fixtures/compare_store_4.html",
+        ]
+        .join("\n");
+    }
+
+    fn render_compare_main_view(&mut self, ui: &mut egui::Ui) {
+        ScrollArea::vertical().id_salt("compare_main_view").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("Comparador Multi-Sitio Puramente Semántico (READ_ONLY)");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("← Volver al navegador").clicked() {
+                        self.main_view = MainView::Browser;
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(
+                    RichText::new("¿Cómo funciona este escenario?")
+                        .strong()
+                        .color(Color32::from_rgb(15, 23, 42)),
+                );
+                ui.label(
+                    "1. En lugar de abrir 10 pestañas con anuncios y JavaScript, el motor descarga todas las URLs en paralelo y solo extrae su Semantic DOM (sin calcular layout visual).",
+                );
+                ui.label(
+                    "2. Detecta precios reales, gastos de envío escondidos al final de la página, stock y especificaciones técnicas, y descarta banners e inyecciones ocultas.",
+                );
+                ui.label(
+                    RichText::new(
+                        "3. Seguridad por capacidades: el núcleo aplica READ_ONLY estricto (CLICK / TYPE_TEXT / SUBMIT bloqueados físicamente), así que ninguna tienda maliciosa puede forzar una compra.",
+                    )
+                    .color(Color32::from_rgb(5, 150, 105)),
+                );
+            });
+
+            ui.add_space(8.0);
+            ui.strong("Fuentes a comparar (una URL https:// o archivo local por línea):");
+            ui.add(
+                egui::TextEdit::multiline(&mut self.compare_urls_input)
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("https://tienda1.example/producto\nhttps://tienda2.example/producto"),
+            );
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("▶ Comparar ahora (READ_ONLY)").clicked() {
+                    self.trigger_comparison();
+                }
+                if ui.button("Cargar 4 tiendas demo (SSD NVMe 2TB)").clicked() {
+                    self.load_default_compare_stores();
+                    self.trigger_comparison();
+                }
+                if let Some(snap) = &self.snapshot
+                    && ui.button("+ Añadir URL actual").clicked()
+                {
+                    if !self.compare_urls_input.ends_with('\n') && !self.compare_urls_input.is_empty()
+                    {
+                        self.compare_urls_input.push('\n');
+                    }
+                    self.compare_urls_input.push_str(&snap.url);
+                }
+            });
+
+            ui.separator();
+
+            if let Some(report) = self.comparison_report.clone() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Política activa: {} · {} fuentes en {} ms",
+                            report.policy_mode,
+                            report.rows.len(),
+                            report.total_ms
+                        ))
+                        .color(Color32::from_rgb(5, 150, 105)),
+                    );
+                });
+                if let Some(best) = &report.best_offer {
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("🏆 Mejor oferta real en stock: {best}"))
+                                .strong()
+                                .color(Color32::from_rgb(22, 163, 74)),
+                        );
+                    });
+                }
+
+                ui.add_space(8.0);
+                let mut open_target: Option<String> = None;
+                let mut probe_target: Option<String> = None;
+
+                egui::Grid::new("compare_table_grid")
+                    .striped(true)
+                    .spacing([12.0, 8.0])
+                    .min_col_width(60.0)
+                    .show(ui, |ui| {
+                        ui.strong("#");
+                        ui.strong("Tienda / Producto");
+                        ui.strong("Precio base");
+                        ui.strong("Envío");
+                        ui.strong("Total real");
+                        ui.strong("Stock");
+                        ui.strong("Seguridad & Velocidad");
+                        ui.strong("Acciones");
+                        ui.end_row();
+
+                        for (idx, row) in report.rows.iter().enumerate() {
+                            ui.label(format!("{}", idx + 1));
+
+                            ui.vertical(|ui| {
+                                let title_txt = if idx == 0 && row.in_stock && row.error.is_none() {
+                                    RichText::new(format!("🏆 {}", row.title))
+                                        .strong()
+                                        .color(Color32::from_rgb(22, 163, 74))
+                                } else {
+                                    RichText::new(&row.title).strong()
+                                };
+                                ui.label(title_txt);
+                                if !row.specs.is_empty() {
+                                    ui.label(
+                                        RichText::new(row.specs.join(" · "))
+                                            .small()
+                                            .color(Color32::from_rgb(71, 85, 105)),
+                                    );
+                                }
+                                if let Some(err) = &row.error {
+                                    ui.colored_label(
+                                        Color32::from_rgb(220, 38, 38),
+                                        format!("Error: {err}"),
+                                    );
+                                }
+                            });
+
+                            ui.label(
+                                row.base_price
+                                    .map(|p| format!("{p:.2} {}", row.currency))
+                                    .unwrap_or_else(|| "n/d".to_string()),
+                            );
+
+                            let (ship_txt, ship_color) = match row.shipping_cost {
+                                Some(s) if s <= 0.001 => {
+                                    ("Gratis".to_string(), Color32::from_rgb(22, 163, 74))
+                                }
+                                Some(s) => (
+                                    format!("+{s:.2} {}", row.currency),
+                                    Color32::from_rgb(180, 83, 9),
+                                ),
+                                None => ("n/d".to_string(), Color32::from_rgb(100, 116, 139)),
+                            };
+                            ui.label(RichText::new(ship_txt).color(ship_color));
+
+                            ui.strong(
+                                row.total_price
+                                    .map(|t| format!("{t:.2} {}", row.currency))
+                                    .unwrap_or_else(|| "n/d".to_string()),
+                            );
+
+                            let stock_color = if row.in_stock {
+                                Color32::from_rgb(22, 163, 74)
+                            } else {
+                                Color32::from_rgb(220, 38, 38)
+                            };
+                            ui.label(RichText::new(&row.stock_status).color(stock_color));
+
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(format!("⚡ {} ms (sin layout)", row.parse_ms)).small());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "🛡 {} bloqueados/ruido · 🔒 {} botones compra bloqueados",
+                                        row.blocked_or_noise_nodes, row.purchase_buttons_locked
+                                    ))
+                                    .small()
+                                    .color(Color32::from_rgb(71, 85, 105)),
+                                );
+                                if let Some(verdict) = self.buy_block_probes.get(&row.target) {
+                                    ui.label(
+                                        RichText::new(verdict)
+                                            .small()
+                                            .color(Color32::from_rgb(220, 38, 38)),
+                                    );
+                                }
+                            });
+
+                            ui.vertical(|ui| {
+                                if ui.small_button("Abrir página").clicked() {
+                                    open_target = Some(row.target.clone());
+                                }
+                                if row.purchase_buttons_locked > 0
+                                    && ui.small_button("Probar bloqueo compra").clicked()
+                                {
+                                    probe_target = Some(row.target.clone());
+                                }
+                            });
+
+                            ui.end_row();
+                        }
+                    });
+
+                if let Some(target) = open_target {
+                    self.main_view = MainView::Browser;
+                    self.address_bar = target.clone();
+                    self.send(AppCommand::Navigate(target));
+                }
+                if let Some(target) = probe_target {
+                    self.send(AppCommand::ProbeBuyBlock(target));
+                }
+            } else {
+                ui.label("Pulsa 'Comparar ahora (READ_ONLY)' o 'Cargar 4 tiendas demo' para generar la tabla comparativa en vivo.");
+            }
+        });
+    }
+
+    fn render_vault_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Local Vault & Bureaucratic Autofill");
+        ui.label(
+            RichText::new("100% local. Agent gets TYPE_TEXT only (same-origin); SUBMIT is kernel-revoked.")
+                .small()
+                .color(Color32::from_rgb(71, 85, 105)),
+        );
+        ui.add_space(4.0);
+
+        ui.horizontal(|ui| {
+            if ui.button("Auto-Fill Local (No Submit)").clicked() {
+                self.send(AppCommand::RunLocalAutofill(self.local_vault.clone()));
+            }
+            ui.checkbox(&mut self.reveal_vault_secrets, "Reveal secrets");
+        });
+
+        if let Some(report) = self.last_autofill_report.clone() {
+            ui.add_space(4.0);
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Filled {} field(s) locally ({} sensitive redacted in audit)",
+                        report.filled_count, report.redacted_count
+                    ))
+                    .strong()
+                    .color(Color32::from_rgb(22, 163, 74)),
+                );
+                if let Some(denial) = &report.agent_submit_denial {
+                    ui.label(
+                        RichText::new(format!("Agent SUBMIT blocked by kernel: {denial:?}"))
+                            .small()
+                            .color(Color32::from_rgb(220, 38, 38)),
+                    );
+                }
+                if let Some(form_id) = report.pending_human_form_id {
+                    ui.add_space(4.0);
+                    if ui
+                        .button(format!(
+                            "Confirm & Submit Form #{} (Physical Human Click)",
+                            form_id.0
+                        ))
+                        .clicked()
+                    {
+                        self.send(AppCommand::HumanSubmit(form_id));
+                    }
+                }
+            });
+        }
+
+        ui.separator();
+        ui.strong("Local Profile Entries (Never Sent to Cloud)");
+        ScrollArea::vertical().id_salt("vault_entries").show(ui, |ui| {
+            for entry in &mut self.local_vault.entries {
+                ui.horizontal(|ui| {
+                    let tag = if entry.sensitive { "🔒 " } else { "" };
+                    ui.label(format!("{tag}{}:", entry.label));
+                });
+                if entry.sensitive && !self.reveal_vault_secrets {
+                    ui.label(
+                        RichText::new(LocalVault::masked_value(entry))
+                            .monospace()
+                            .color(Color32::from_rgb(100, 116, 139)),
+                    );
+                } else {
+                    ui.text_edit_singleline(&mut entry.value);
+                }
+                ui.add_space(4.0);
+            }
+        });
+    }
 }
 
 impl eframe::App for AiExplorerApp {
@@ -588,6 +1322,11 @@ impl eframe::App for AiExplorerApp {
         self.render_sidebar(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            if self.main_view == MainView::Compare {
+                self.render_compare_main_view(ui);
+                return;
+            }
+
             let avail = ui.available_size();
             if avail.x >= 200.0
                 && avail.y >= 200.0
@@ -599,10 +1338,17 @@ impl eframe::App for AiExplorerApp {
             }
 
             if let Some(snap) = self.snapshot.clone() {
+                let mut focus_state = FocusedInputState {
+                    node_id: self.focused_input,
+                    text: &mut self.focused_input_text,
+                    is_password: self.focused_input_is_password,
+                    just_focused: &mut self.focused_input_just_focused,
+                };
                 let interactions = render_canvas(
                     ui,
                     &snap.display_list,
                     self.selected_node,
+                    &mut focus_state,
                     &self.textures,
                     &self.failed_images,
                 );
@@ -614,12 +1360,43 @@ impl eframe::App for AiExplorerApp {
                         }
                         CanvasInteraction::SelectInput(node_id) => {
                             self.selected_node = Some(node_id);
-                            self.show_sidebar = true;
-                            self.active_tab = SidebarTab::Nodes;
-                            self.status_line = format!(
-                                "Selected input #{} — type in the Nodes tab or Copilot ('type {} <text>')",
-                                node_id.0, node_id.0
-                            );
+                            let (initial_val, is_pass, is_select) = snap
+                                .observation
+                                .nodes
+                                .iter()
+                                .find(|n| n.id == node_id)
+                                .map(|n| {
+                                    let (pass, sel) = match &n.role {
+                                        SemanticRole::TextInput {
+                                            input_type,
+                                            is_sensitive,
+                                        } => (*is_sensitive, input_type == "select"),
+                                        _ => (false, false),
+                                    };
+                                    (n.value.clone().unwrap_or_default(), pass, sel)
+                                })
+                                .unwrap_or((String::new(), false, false));
+
+                            if !is_select {
+                                self.focused_input = Some(node_id);
+                                self.focused_input_text = initial_val;
+                                self.focused_input_is_password = is_pass;
+                                self.focused_input_just_focused = true;
+                                self.status_line = format!(
+                                    "Campo #{} enfocado — escribe directamente con tu teclado y pulsa Enter",
+                                    node_id.0
+                                );
+                            }
+                        }
+                        CanvasInteraction::HumanType { node_id, text } => {
+                            self.send(AppCommand::HumanType { node_id, text });
+                        }
+                        CanvasInteraction::HumanSubmitFromInput(node_id) => {
+                            self.focused_input = None;
+                            self.send(AppCommand::HumanSubmitFromInput(node_id));
+                        }
+                        CanvasInteraction::BlurInput => {
+                            self.focused_input = None;
                         }
                         CanvasInteraction::Scroll { delta_x, delta_y } => {
                             self.send(AppCommand::Execute(AgentAction::Scroll {
@@ -635,24 +1412,48 @@ impl eframe::App for AiExplorerApp {
                 });
             }
         });
+
+        self.tick_gui_script(ctx);
     }
 }
 
-fn default_initial_target() -> String {
-    if let Some(arg) = env::args().nth(1) {
-        return arg;
+fn parse_gui_args() -> (String, Option<String>) {
+    let mut target: Option<String> = None;
+    let mut script_path: Option<String> = None;
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--gui-script" {
+            script_path = args.next();
+        } else if let Some(rest) = arg.strip_prefix("--gui-script=") {
+            script_path = Some(rest.to_string());
+        } else if !arg.starts_with('-') && target.is_none() {
+            target = Some(arg);
+        }
     }
-    if Path::new("tests/fixtures/styled_showcase.html").exists() {
-        "tests/fixtures/styled_showcase.html".to_string()
-    } else if Path::new("tests/fixtures/layout_attacks.html").exists() {
-        "tests/fixtures/layout_attacks.html".to_string()
-    } else {
-        "https://example.com".to_string()
-    }
+
+    let resolved_target = target.unwrap_or_else(|| {
+        if Path::new("tests/fixtures/styled_showcase.html").exists() {
+            "tests/fixtures/styled_showcase.html".to_string()
+        } else if Path::new("tests/fixtures/layout_attacks.html").exists() {
+            "tests/fixtures/layout_attacks.html".to_string()
+        } else {
+            "https://example.com".to_string()
+        }
+    });
+
+    (resolved_target, script_path)
 }
 
 fn main() -> eframe::Result<()> {
-    let initial_target = default_initial_target();
+    let (initial_target, script_path) = parse_gui_args();
+    let script_runner = script_path.and_then(|path| match GuiScriptRunner::from_file(&path) {
+        Ok(runner) => Some(runner),
+        Err(err) => {
+            eprintln!("Warning: {err}");
+            None
+        }
+    });
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AI Explorer — Semantic AI Browser")
@@ -664,6 +1465,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "AI Explorer",
         options,
-        Box::new(move |cc| Ok(Box::new(AiExplorerApp::new(cc, initial_target)))),
+        Box::new(move |cc| Ok(Box::new(AiExplorerApp::new(cc, initial_target, script_runner)))),
     )
 }

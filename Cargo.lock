@@ -156,6 +156,7 @@ dependencies = [
  "engine-render",
  "image",
  "semantic-dom",
+ "serde",
  "serde_json",
  "tokio",
 ]

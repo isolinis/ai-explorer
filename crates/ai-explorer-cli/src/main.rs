@@ -1,6 +1,6 @@
 use ai_runtime::{
     ActionOutcome, AgentAction, AgentObservation, AgentSession, DefaultPageLoader, RuntimeConfig,
-    tool_definitions_for_policy,
+    compare_targets, format_comparison_table, tool_definitions_for_policy,
 };
 use anyhow::{Result, anyhow, bail};
 use engine_layout::Viewport;
@@ -29,6 +29,9 @@ struct CliConfig {
     render_svg_path: Option<String>,
     render_ascii: bool,
     security_overlay: bool,
+    reader_mode: bool,
+    compare_mode: bool,
+    compare_targets: Vec<String>,
     show_help: bool,
 }
 
@@ -54,6 +57,8 @@ OPTIONS:
       --render-svg <FILE>    Render viewport SVG (with Set-of-Marks badges) to FILE
       --render-ascii         Render an 80x24 ASCII wireframe preview to stdout
       --security-overlay     Show dashed diagnostic boxes for blocked nodes in renders
+      --reader               Reconstruct clean verified Reader view (strip cookies/ads/injections)
+      --compare <T1> <T2>... Compare multiple URLs/fixtures in parallel READ_ONLY semantic mode
 
 REPL COMMANDS:
   observe | click <id> | type <id> <text> | submit <id> | scroll <dx> <dy>
@@ -70,6 +75,7 @@ impl CliConfig {
     fn render_options(&self) -> RenderOptions {
         RenderOptions {
             show_security_overlay: self.security_overlay,
+            reader_mode: self.reader_mode,
             ..RenderOptions::default()
         }
     }
@@ -133,6 +139,9 @@ where
     let mut render_svg_path = None;
     let mut render_ascii = false;
     let mut security_overlay = false;
+    let mut reader_mode = false;
+    let mut compare_mode = false;
+    let mut compare_targets = Vec::new();
     let mut show_help = false;
     let mut target = None;
 
@@ -151,6 +160,8 @@ where
             "--repl" => repl = true,
             "--render-ascii" => render_ascii = true,
             "--security-overlay" => security_overlay = true,
+            "--reader" => reader_mode = true,
+            "--compare" => compare_mode = true,
             "--viewport" => {
                 let raw = iter
                     .next()
@@ -182,6 +193,7 @@ where
             unknown if unknown.starts_with('-') => {
                 bail!("unknown option '{unknown}' (run with --help for usage)");
             }
+            _ if compare_mode => compare_targets.push(arg),
             _ if target.is_none() => target = Some(arg),
             _ => {}
         }
@@ -203,6 +215,9 @@ where
         render_svg_path,
         render_ascii,
         security_overlay,
+        reader_mode,
+        compare_mode,
+        compare_targets,
         show_help,
     })
 }
@@ -504,6 +519,19 @@ async fn main() -> Result<()> {
     }
 
     let loader = DefaultPageLoader;
+    if config.compare_mode {
+        if config.compare_targets.is_empty() {
+            bail!("--compare requires at least one URL or fixture path");
+        }
+        let report = compare_targets(&config.compare_targets, &loader).await;
+        if config.json_output {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!("{}", format_comparison_table(&report));
+        }
+        return Ok(());
+    }
+
     let mut session =
         AgentSession::open(&config.target, &loader, config.viewport, runtime_config).await?;
 

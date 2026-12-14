@@ -10,13 +10,27 @@ use std::collections::HashMap;
 pub enum CanvasInteraction {
     ClickNode(SemanticNodeId),
     SelectInput(SemanticNodeId),
+    HumanType {
+        node_id: SemanticNodeId,
+        text: String,
+    },
+    HumanSubmitFromInput(SemanticNodeId),
+    BlurInput,
     Scroll { delta_x: f32, delta_y: f32 },
+}
+
+pub struct FocusedInputState<'a> {
+    pub node_id: Option<SemanticNodeId>,
+    pub text: &'a mut String,
+    pub is_password: bool,
+    pub just_focused: &'a mut bool,
 }
 
 pub fn render_canvas(
     ui: &mut egui::Ui,
     display_list: &DisplayList,
     selected_node: Option<SemanticNodeId>,
+    focused_input: &mut FocusedInputState<'_>,
     textures: &HashMap<String, TextureHandle>,
     failed_images: &HashMap<String, String>,
 ) -> Vec<CanvasInteraction> {
@@ -75,14 +89,17 @@ pub fn render_canvas(
                 }
             }
             DisplayCommand::DrawText {
+                node_id,
                 x,
                 y,
                 text,
                 font_size,
                 bold,
                 color,
-                ..
             } => {
+                if focused_input.node_id == Some(*node_id) {
+                    continue;
+                }
                 let pos = origin + vec2(*x, (*y - *font_size).max(2.0));
                 let draw_color = to_color32(*color);
                 let font = FontId::proportional(*font_size);
@@ -233,6 +250,54 @@ pub fn render_canvas(
         });
     }
 
+    // Editor interactivo real superpuesto sobre el <input> enfocado para escribir con el teclado físico
+    if let Some(focus_id) = focused_input.node_id
+        && let Some(meta) = display_list
+            .nodes
+            .iter()
+            .find(|n| n.node_id == focus_id && n.role_name == "TextInput")
+    {
+        let input_rect = Rect::from_min_size(
+            origin + vec2(meta.viewport_rect.x, meta.viewport_rect.y),
+            vec2(
+                meta.viewport_rect.width.max(60.0),
+                meta.viewport_rect.height.max(24.0),
+            ),
+        );
+        clip_painter.rect_filled(input_rect, CornerRadius::same(4), Color32::WHITE);
+        clip_painter.rect_stroke(
+            input_rect,
+            CornerRadius::same(4),
+            Stroke::new(2.0_f32, Color32::from_rgb(37, 99, 235)),
+            StrokeKind::Inside,
+        );
+
+        let inner_rect = input_rect.shrink2(vec2(6.0, 2.0));
+        let edit = egui::TextEdit::singleline(focused_input.text)
+            .id(egui::Id::new(("canvas_live_input", focus_id.0)))
+            .password(focused_input.is_password)
+            .frame(false)
+            .text_color(Color32::from_rgb(15, 23, 42))
+            .vertical_align(egui::Align::Center)
+            .hint_text("Escribe aquí y pulsa Enter…");
+        let edit_resp = ui.put(inner_rect, edit);
+        if *focused_input.just_focused {
+            edit_resp.request_focus();
+            *focused_input.just_focused = false;
+        }
+        if edit_resp.changed() {
+            interactions.push(CanvasInteraction::HumanType {
+                node_id: focus_id,
+                text: focused_input.text.clone(),
+            });
+        }
+        if (edit_resp.lost_focus() || edit_resp.has_focus())
+            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        {
+            interactions.push(CanvasInteraction::HumanSubmitFromInput(focus_id));
+        }
+    }
+
     // Clic sobre el canvas
     if response.clicked()
         && let Some(pos) = response.interact_pointer_pos()
@@ -242,8 +307,11 @@ pub fn render_canvas(
             if meta.role_name == "TextInput" {
                 interactions.push(CanvasInteraction::SelectInput(meta.node_id));
             } else {
+                interactions.push(CanvasInteraction::BlurInput);
                 interactions.push(CanvasInteraction::ClickNode(meta.node_id));
             }
+        } else {
+            interactions.push(CanvasInteraction::BlurInput);
         }
     }
 
@@ -268,12 +336,12 @@ pub fn hit_test_node(display_list: &DisplayList, x: f32, y: f32) -> Option<&Rend
         x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()
     };
 
-    if let Some(found) = display_list
-        .nodes
-        .iter()
-        .rev()
-        .find(|m| contains(m) && (m.interactive || m.status != RenderNodeStatus::Allowed))
-    {
+    if let Some(found) = display_list.nodes.iter().rev().find(|m| {
+        contains(m)
+            && (m.role_name == "TextInput"
+                || m.interactive
+                || m.status != RenderNodeStatus::Allowed)
+    }) {
         return Some(found);
     }
 
