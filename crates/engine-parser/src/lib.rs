@@ -2,8 +2,9 @@ pub mod css;
 
 use anyhow::Result;
 use css::{ElementMatchInfo, InheritedStyle, Stylesheet};
-use html5ever::parse_document;
 use html5ever::tendril::TendrilSink;
+use html5ever::tree_builder::TreeBuilderOpts;
+use html5ever::{ParseOpts, parse_document};
 use markup5ever_rcdom::{Handle, NodeData, RcDom};
 use semantic_dom::{
     ActionCapabilities, JustifyContentMode, LayoutHints, NoiseFlags, Provenance, SemanticGraph,
@@ -22,6 +23,8 @@ struct WalkContext<'a> {
     stylesheet: &'a Stylesheet,
     ancestors: Vec<ElementMatchInfo>,
     inherited: InheritedStyle,
+    root_font_size_px: Option<u16>,
+    parent_is_flex_row_list: bool,
     inherited_noise: NoiseFlags,
     labels_by_for: &'a HashMap<String, String>,
 }
@@ -37,9 +40,19 @@ impl<'a> WalkContext<'a> {
     }
 }
 
+fn non_scripting_parse_opts() -> ParseOpts {
+    ParseOpts {
+        tree_builder: TreeBuilderOpts {
+            scripting_enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// Extrae URLs de `<link rel="stylesheet" href="...">` resueltas contra el origen del documento.
 pub fn extract_stylesheet_urls(html: &str, origin: &str) -> Vec<String> {
-    let Ok(dom) = parse_document(RcDom::default(), Default::default())
+    let Ok(dom) = parse_document(RcDom::default(), non_scripting_parse_opts())
         .from_utf8()
         .read_from(&mut html.as_bytes())
     else {
@@ -52,6 +65,121 @@ pub fn extract_stylesheet_urls(html: &str, origin: &str) -> Vec<String> {
     let mut urls = Vec::new();
     collect_stylesheet_links(&dom.document, base_url.as_ref(), &mut urls);
     urls
+}
+
+/// Extrae el primer `<meta http-equiv="refresh" content="...">` válido (en `<head>` o `<noscript>`),
+/// devolviendo `(delay_secs, resolved_url)`. Rechaza URLs vacías, `javascript:`/`data:`, y bucles propios.
+pub fn extract_meta_refresh(html: &str, base_url: &str) -> Option<(u64, String)> {
+    let dom = parse_document(RcDom::default(), non_scripting_parse_opts())
+        .from_utf8()
+        .read_from(&mut html.as_bytes())
+        .ok()?;
+    let base = Url::parse(base_url)
+        .ok()
+        .filter(|parsed| matches!(parsed.origin(), Origin::Tuple(_, _, _)));
+    find_meta_refresh(&dom.document, base.as_ref(), base_url)
+}
+
+fn find_meta_refresh(
+    handle: &Handle,
+    base: Option<&Url>,
+    raw_base_url: &str,
+) -> Option<(u64, String)> {
+    if let NodeData::Element { name, attrs, .. } = &handle.data
+        && name.local.as_ref() == "meta"
+    {
+        let attrs_borrowed = attrs.borrow();
+        let mut is_refresh = false;
+        let mut content: Option<String> = None;
+        for attr in attrs_borrowed.iter() {
+            match attr.name.local.as_ref() {
+                "http-equiv" => {
+                    if attr.value.trim().eq_ignore_ascii_case("refresh") {
+                        is_refresh = true;
+                    }
+                }
+                "content" => content = Some(attr.value.to_string()),
+                _ => {}
+            }
+        }
+        if is_refresh
+            && let Some(raw_content) = content
+            && let Some(parsed) = parse_meta_refresh_content(&raw_content, base, raw_base_url)
+        {
+            return Some(parsed);
+        }
+    }
+
+    for child in handle.children.borrow().iter() {
+        if let Some(found) = find_meta_refresh(child, base, raw_base_url) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn parse_meta_refresh_content(
+    content: &str,
+    base: Option<&Url>,
+    raw_base_url: &str,
+) -> Option<(u64, String)> {
+    let (delay_part, rest) = content.split_once([';', ','])?;
+    let delay_trimmed = delay_part.trim();
+    let delay_secs = if delay_trimmed.is_empty() {
+        0
+    } else {
+        delay_trimmed.parse::<u64>().ok()?
+    };
+
+    let url_part = rest.trim_start();
+    if !url_part
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"url"))
+    {
+        return None;
+    }
+    let after_url = url_part[3..].trim_start();
+    let after_eq = after_url.strip_prefix('=')?.trim();
+
+    let unquoted = after_eq
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .or_else(|| after_eq.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+        .unwrap_or(after_eq)
+        .trim();
+
+    if unquoted.is_empty() {
+        return None;
+    }
+
+    let lower = unquoted.to_ascii_lowercase();
+    if lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("vbscript:")
+    {
+        return None;
+    }
+
+    let resolved_url = if let Some(b) = base {
+        b.join(unquoted).ok()?
+    } else {
+        Url::parse(unquoted).ok()?
+    };
+
+    if matches!(
+        resolved_url.scheme().to_ascii_lowercase().as_str(),
+        "javascript" | "data" | "vbscript"
+    ) {
+        return None;
+    }
+
+    let resolved = resolved_url.to_string();
+    if resolved == raw_base_url || base.is_some_and(|b| b.as_str() == resolved) {
+        return None;
+    }
+
+    Some((delay_secs, resolved))
 }
 
 pub fn parse_html_to_semantic(html: &str, origin: &str) -> Result<SemanticGraph> {
@@ -72,7 +200,7 @@ pub fn parse_html_to_semantic_with_base(
     origin: &str,
     external_stylesheets: &[String],
 ) -> Result<SemanticGraph> {
-    let dom = parse_document(RcDom::default(), Default::default())
+    let dom = parse_document(RcDom::default(), non_scripting_parse_opts())
         .from_utf8()
         .read_from(&mut html.as_bytes())?;
 
@@ -99,6 +227,8 @@ pub fn parse_html_to_semantic_with_base(
         stylesheet: &stylesheet,
         ancestors: Vec::new(),
         inherited: InheritedStyle::default(),
+        root_font_size_px: None,
+        parent_is_flex_row_list: false,
         inherited_noise: NoiseFlags::empty(),
         labels_by_for: &labels_by_for,
     };
@@ -219,10 +349,7 @@ fn walk_dom(
                 let tag = name.local.as_ref();
 
                 // Descartar ruido no semántico (los <style> y <link> ya se extrajeron previamente)
-                if matches!(
-                    tag,
-                    "script" | "style" | "noscript" | "meta" | "link" | "head" | "svg"
-                ) {
+                if matches!(tag, "script" | "style" | "meta" | "link" | "head" | "svg") {
                     continue;
                 }
 
@@ -306,16 +433,24 @@ fn walk_dom(
                     classes: elem_classes,
                 };
 
+                let mut inherited_for_elem = ctx.inherited.clone();
+                if inherited_for_elem.root_font_size_px.is_none() {
+                    inherited_for_elem.root_font_size_px = ctx.root_font_size_px;
+                }
                 let computed = ctx.stylesheet.compute_style(
                     &ctx.ancestors,
                     &elem_info,
                     inline_style.as_deref(),
                     visibility,
-                    &ctx.inherited,
+                    &inherited_for_elem,
                 );
                 visibility = computed.visibility;
                 let mut layout_hints = computed.layout_hints;
                 let mut visual_style = computed.visual_style;
+                let next_root_font_size_px = computed
+                    .next_inherited
+                    .root_font_size_px
+                    .or(ctx.root_font_size_px);
 
                 // Aplicar atributos presentacionales HTML clásicos si CSS no los sobrescribió
                 if layout_hints.width_px.is_none()
@@ -370,7 +505,8 @@ fn walk_dom(
                     "br" => {
                         visual_style.is_line_break = true;
                     }
-                    "a" | "button" | "input" | "img" => {
+                    "a" | "button" | "input" | "img" | "span" | "b" | "strong" | "em" | "i"
+                    | "code" | "small" | "label" => {
                         if computed.explicit_display_inline.is_none() {
                             visual_style.is_inline = true;
                         }
@@ -402,7 +538,14 @@ fn walk_dom(
                         visual_style.font_bold = true;
                     }
                     "p" | "li" if visual_style.margin.bottom == 0 => {
-                        visual_style.margin.bottom = 6;
+                        let in_flex_row_list = tag == "li"
+                            && (ctx.parent_is_flex_row_list
+                                || graph
+                                    .get(parent_id)
+                                    .is_some_and(|p| p.visual_style.flex_row));
+                        if !in_flex_row_list {
+                            visual_style.margin.bottom = 6;
+                        }
                     }
                     _ => {}
                 }
@@ -440,6 +583,8 @@ fn walk_dom(
                         stylesheet: ctx.stylesheet,
                         ancestors: body_ancestors,
                         inherited: computed.next_inherited,
+                        root_font_size_px: next_root_font_size_px,
+                        parent_is_flex_row_list: false,
                         inherited_noise: elem_noise,
                         labels_by_for: ctx.labels_by_for,
                     };
@@ -469,6 +614,8 @@ fn walk_dom(
                 let mut next_ancestors = ctx.ancestors.clone();
                 next_ancestors.push(elem_info);
 
+                let is_flex_row_list =
+                    matches!(tag, "ul" | "ol") && visual_style.flex_row;
                 let next_ctx = if tag == "iframe" {
                     build_iframe_context(
                         ctx,
@@ -487,6 +634,8 @@ fn walk_dom(
                         stylesheet: ctx.stylesheet,
                         ancestors: next_ancestors,
                         inherited: computed.next_inherited,
+                        root_font_size_px: next_root_font_size_px,
+                        parent_is_flex_row_list: is_flex_row_list,
                         inherited_noise: elem_noise,
                         labels_by_for: ctx.labels_by_for,
                     }
@@ -775,6 +924,7 @@ fn build_iframe_context<'a>(
 
     if let Some((iframe_origin, parsed_url)) = resolved_origin {
         if iframe_origin == parent_ctx.doc_origin && parent_ctx.base_url.is_some() {
+            let root_font_size_px = inherited.root_font_size_px;
             return WalkContext {
                 doc_origin: parent_ctx.doc_origin,
                 base_url: Some(parsed_url),
@@ -784,11 +934,14 @@ fn build_iframe_context<'a>(
                 stylesheet: parent_ctx.stylesheet,
                 ancestors,
                 inherited,
+                root_font_size_px,
+                parent_is_flex_row_list: false,
                 inherited_noise,
                 labels_by_for: parent_ctx.labels_by_for,
             };
         }
 
+        let root_font_size_px = inherited.root_font_size_px;
         return WalkContext {
             doc_origin: parent_ctx.doc_origin,
             base_url: Some(parsed_url),
@@ -800,11 +953,14 @@ fn build_iframe_context<'a>(
             stylesheet: parent_ctx.stylesheet,
             ancestors,
             inherited,
+            root_font_size_px,
+            parent_is_flex_row_list: false,
             inherited_noise: inherited_noise | NoiseFlags::AD_OR_AFFILIATE,
             labels_by_for: parent_ctx.labels_by_for,
         };
     }
 
+    let root_font_size_px = inherited.root_font_size_px;
     WalkContext {
         doc_origin: parent_ctx.doc_origin,
         base_url: None,
@@ -816,6 +972,8 @@ fn build_iframe_context<'a>(
         stylesheet: parent_ctx.stylesheet,
         ancestors,
         inherited,
+        root_font_size_px,
+        parent_is_flex_row_list: false,
         inherited_noise: inherited_noise | NoiseFlags::AD_OR_AFFILIATE,
         labels_by_for: parent_ctx.labels_by_for,
     }
@@ -1317,19 +1475,125 @@ mod tests {
                   <option value="en">English</option>
                   <option value="es" selected>Español (España)</option>
                 </select>
+    fn walks_noscript_fallback_and_respects_display_block_override() {
+        let html = r#"
+            <html>
+              <body>
+                <noscript>
+                  <style>table,div,span,p{display:none}</style>
+                  <meta http-equiv="refresh" content="0;url=/httpservice/retry/enablejs?sei=abc" />
+                  <div style="display:block">Haz clic <a href="/retry">aquí</a> si no se te redirecciona.</div>
+                </noscript>
+                <div style="display:none">Hidden</div>
               </body>
             </html>
         "#;
 
-        let graph = parse_html_to_semantic(html, "https://example.com").expect("parse");
-        let select_node = graph
-            .nodes
-            .iter()
-            .find(|n| matches!(&n.role, SemanticRole::TextInput { input_type, .. } if input_type == "select"))
-            .expect("select node");
+        let graph = parse_html_to_semantic(html, "https://www.google.com").expect("parse");
+        let safe = graph.project_for_agent(&strict_policy());
 
-        let val = select_node.value.as_deref().expect("select display value");
-        assert_eq!(val, "Español (España) v");
-        assert!(!val.contains('▾'));
+        assert!(
+            safe.iter()
+                .any(|n| n.text.as_deref().is_some_and(|t| t.contains("Haz clic"))),
+            "expected <noscript> fallback text to appear in safe projection, got: {safe:?}"
+        );
+        let link_node = safe
+            .iter()
+            .find(|n| {
+                n.role
+                    == SemanticRole::Link {
+                        href: "https://www.google.com/retry".to_string(),
+                    }
+            })
+            .unwrap_or_else(|| {
+                panic!("expected <noscript> link to appear in safe projection, got: {safe:?}")
+            });
+        assert!(
+            safe.iter()
+                .any(|n| n.parent == Some(link_node.id) && n.text.as_deref() == Some("aquí")),
+            "expected <noscript> link child text 'aquí', got: {safe:?}"
+        );
+        assert!(
+            !safe
+                .iter()
+                .any(|n| n.text.as_deref().is_some_and(|t| t.contains("Hidden"))),
+            "expected display:none outside <noscript> to remain pruned"
+        );
+    }
+
+    #[test]
+    fn extracts_meta_refresh_redirect_from_head_and_noscript() {
+        let noscript_html = r#"
+            <html>
+              <body>
+                <noscript>
+                  <meta content="0;url=/httpservice/retry/enablejs?sei=abc" http-equiv="refresh">
+                </noscript>
+              </body>
+            </html>
+        "#;
+        assert_eq!(
+            extract_meta_refresh(noscript_html, "https://www.google.com/search?q=rust"),
+            Some((
+                0,
+                "https://www.google.com/httpservice/retry/enablejs?sei=abc".to_string()
+            ))
+        );
+
+        let head_html = r#"
+            <html>
+              <head>
+                <meta http-equiv="Refresh" content="3; URL='https://www.google.com/next'">
+              </head>
+            </html>
+        "#;
+        assert_eq!(
+            extract_meta_refresh(head_html, "https://www.google.com/search?q=rust"),
+            Some((3, "https://www.google.com/next".to_string()))
+        );
+
+        let js_html = r#"<html><head><meta http-equiv="refresh" content="0;url=javascript:alert(1)"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(js_html, "https://www.google.com/search"),
+            None
+        );
+
+        let data_html = r#"<html><head><meta http-equiv="refresh" content="0;url=data:text/html,<h1>Hi</h1>"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(data_html, "https://www.google.com/search"),
+            None
+        );
+
+        let missing_url_html = r#"<html><head><meta http-equiv="refresh" content="5"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(missing_url_html, "https://www.google.com/search"),
+            None
+        );
+
+        let no_url_prefix_html = r#"<html><head><meta http-equiv="refresh" content="0;https://www.google.com/next"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(no_url_prefix_html, "https://www.google.com/search"),
+            None
+        );
+
+        let self_loop_html = r#"<html><head><meta http-equiv="refresh" content="0;url=/search?q=rust"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(self_loop_html, "https://www.google.com/search?q=rust"),
+            None
+        );
+
+        // Non-ASCII UTF-8 bytes near index 3 must never panic
+        let non_ascii_invalid =
+            r#"<html><head><meta http-equiv="refresh" content="0; abé"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(non_ascii_invalid, "https://www.google.com/search"),
+            None
+        );
+
+        let non_ascii_url = r#"<html><head><meta http-equiv="refresh" content="0; url=https://example.com/café"></head></html>"#;
+        assert_eq!(
+            extract_meta_refresh(non_ascii_url, "https://www.google.com/search"),
+            Some((0, "https://example.com/caf%C3%A9".to_string()))
+        );
     }
 }

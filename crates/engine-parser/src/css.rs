@@ -17,6 +17,7 @@ pub struct InheritedStyle {
     pub text_color: Option<CssColor>,
     pub effective_bg: CssColor,
     pub font_size_px: Option<u16>,
+    pub root_font_size_px: Option<u16>,
     pub font_bold: bool,
     pub text_align: TextAlign,
 }
@@ -27,6 +28,7 @@ impl Default for InheritedStyle {
             text_color: None,
             effective_bg: CssColor::rgb(255, 255, 255),
             font_size_px: None,
+            root_font_size_px: None,
             font_bold: false,
             text_align: TextAlign::Left,
         }
@@ -60,6 +62,7 @@ struct CompoundSelector {
     id: Option<String>,
     classes: Vec<String>,
     universal: bool,
+    pseudo_classes: u16,
 }
 
 impl CompoundSelector {
@@ -183,6 +186,9 @@ impl Stylesheet {
         }
         matched.sort_by_key(|(spec, order, _)| (*spec, *order));
 
+        let html_hidden = visibility.contains(VisibilityFlags::CLIPPED_OR_HIDDEN);
+        let mut css_display_none = false;
+
         let mut layout_hints = LayoutHints::default();
         let mut visual_style = VisualStyle::default();
         let mut explicit_text_color: Option<CssColor> = None;
@@ -190,9 +196,19 @@ impl Stylesheet {
         let mut explicit_font_bold: Option<bool> = None;
         let mut explicit_text_align: Option<TextAlign> = None;
         let mut explicit_display_inline: Option<bool> = None;
+        let html_hidden = visibility.contains(VisibilityFlags::CLIPPED_OR_HIDDEN);
+        let mut css_display_none = false;
+        let mut css_visibility_hidden = false;
+        let mut css_clipped = false;
+        let mut is_grid = false;
+        let mut grid_cols = 0usize;
 
         let base_font = inherited
             .font_size_px
+            .map(f32::from)
+            .unwrap_or(DEFAULT_BASE_FONT_PX);
+        let root_font = inherited
+            .root_font_size_px
             .map(f32::from)
             .unwrap_or(DEFAULT_BASE_FONT_PX);
 
@@ -202,7 +218,9 @@ impl Stylesheet {
                     &decl.property,
                     &decl.value,
                     base_font,
+                    root_font,
                     &mut visibility,
+                    &mut css_display_none,
                     &mut layout_hints,
                     &mut visual_style,
                     &mut explicit_text_color,
@@ -210,6 +228,11 @@ impl Stylesheet {
                     &mut explicit_font_bold,
                     &mut explicit_text_align,
                     &mut explicit_display_inline,
+                    &mut css_display_none,
+                    &mut css_visibility_hidden,
+                    &mut css_clipped,
+                    &mut is_grid,
+                    &mut grid_cols,
                 );
             }
         }
@@ -220,7 +243,9 @@ impl Stylesheet {
                     &decl.property,
                     &decl.value,
                     base_font,
+                    root_font,
                     &mut visibility,
+                    &mut css_display_none,
                     &mut layout_hints,
                     &mut visual_style,
                     &mut explicit_text_color,
@@ -228,8 +253,23 @@ impl Stylesheet {
                     &mut explicit_font_bold,
                     &mut explicit_text_align,
                     &mut explicit_display_inline,
+                    &mut css_display_none,
+                    &mut css_visibility_hidden,
+                    &mut css_clipped,
+                    &mut is_grid,
+                    &mut grid_cols,
                 );
             }
+        }
+
+        if html_hidden || css_display_none || css_visibility_hidden || css_clipped {
+            visibility.insert(VisibilityFlags::CLIPPED_OR_HIDDEN);
+        } else {
+            visibility.remove(VisibilityFlags::CLIPPED_OR_HIDDEN);
+        }
+
+        if is_grid {
+            visual_style.flex_row = grid_cols >= 2;
         }
 
         if let Some(is_inline) = explicit_display_inline {
@@ -258,10 +298,20 @@ impl Stylesheet {
             visual_style.text_align = align;
         }
 
+        let next_root_font_size_px = if current.tag == "html" {
+            layout_hints
+                .font_size_px
+                .map(|px| px.clamp(10, 24))
+                .or(inherited.root_font_size_px)
+        } else {
+            inherited.root_font_size_px
+        };
+
         let next_inherited = InheritedStyle {
             text_color: explicit_text_color.or(inherited.text_color),
             effective_bg,
             font_size_px: layout_hints.font_size_px.or(inherited.font_size_px),
+            root_font_size_px: next_root_font_size_px,
             font_bold: explicit_font_bold.unwrap_or(inherited.font_bold),
             text_align: explicit_text_align.unwrap_or(inherited.text_align),
         };
@@ -277,22 +327,34 @@ impl Stylesheet {
 }
 
 fn media_query_applies_to_desktop(header: &str) -> bool {
-    if header.contains("print")
-        || header.contains("forced-colors")
-        || header.contains("prefers-color-scheme:dark")
-        || header.contains("prefers-color-scheme: dark")
-        || header.contains("prefers-contrast")
+    let list = header.strip_prefix("@media").unwrap_or(header).trim();
+    if list.is_empty() {
+        return true;
+    }
+    list.split(',').any(single_media_query_applies_to_desktop)
+}
+
+fn single_media_query_applies_to_desktop(query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return false;
+    }
+    if query.contains("print")
+        || query.contains("forced-colors")
+        || query.contains("prefers-color-scheme:dark")
+        || query.contains("prefers-color-scheme: dark")
+        || query.contains("prefers-contrast")
     {
         return false;
     }
 
-    // Descartar queries exclusivamente móviles (max-width <= 640px) o pantallas gigantes (min-width > 1400px)
-    if let Some(px) = extract_media_px(header, "max-width")
-        && px <= 640
+    // Descartar queries móviles/tablet estrechas (max-width <= 960px, e.g. 60em) o pantallas gigantes (min-width > 1400px)
+    if let Some(px) = extract_media_px(query, "max-width")
+        && px <= 960
     {
         return false;
     }
-    if let Some(px) = extract_media_px(header, "min-width")
+    if let Some(px) = extract_media_px(query, "min-width")
         && px > 1400
     {
         return false;
@@ -480,7 +542,9 @@ fn parse_selector(raw: &str) -> Option<Selector> {
         if compound.id.is_some() {
             spec_id = spec_id.saturating_add(1);
         }
-        spec_cls = spec_cls.saturating_add(compound.classes.len() as u16);
+        spec_cls = spec_cls
+            .saturating_add(compound.classes.len() as u16)
+            .saturating_add(compound.pseudo_classes);
         if compound.tag.is_some() {
             spec_tag = spec_tag.saturating_add(1);
         }
@@ -498,36 +562,82 @@ fn parse_selector(raw: &str) -> Option<Selector> {
     }
 }
 
+fn find_top_level_colon(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_compound_selector(token: &str) -> Option<CompoundSelector> {
     if token.contains("::") {
         return None;
     }
 
-    // Separar pseudo-clases (descartar :hover, :focus, :active, etc.; permitir :link/:root)
-    let mut base = token;
-    if let Some((head, pseudo)) = token.split_once(':') {
-        let p_lower = pseudo.to_ascii_lowercase();
-        if p_lower == "root" && head.is_empty() {
+    // Separar pseudo-clases: permitir :link, :root y :not(:focus)/:not(:hover)/:not(:active);
+    // rechazar :visited, :hover, :focus, :active, etc.
+    let (base, pseudo_count) = if let Some(colon_idx) = token.find(':') {
+        let head = &token[..colon_idx];
+        let mut rest = &token[colon_idx..];
+        let mut count = 0u16;
+        let mut is_root = false;
+
+        while !rest.is_empty() {
+            let after_colon = rest.strip_prefix(':')?;
+            let (seg, next_rest) = match find_top_level_colon(after_colon) {
+                Some(idx) => (&after_colon[..idx], &after_colon[idx..]),
+                None => (after_colon, ""),
+            };
+            let seg_lower = seg.trim().to_ascii_lowercase();
+            if seg_lower == "root" && head.is_empty() && next_rest.is_empty() && count == 0 {
+                is_root = true;
+                count = 1;
+                break;
+            } else if seg_lower == "link" {
+                count = count.saturating_add(1);
+            } else {
+                let inner = seg_lower
+                    .strip_prefix("not(")
+                    .and_then(|s| s.strip_suffix(')'))?;
+                if matches!(inner.trim(), ":focus" | ":hover" | ":active") {
+                    count = count.saturating_add(1);
+                } else {
+                    return None;
+                }
+            }
+            rest = next_rest;
+        }
+
+        if is_root {
             return Some(CompoundSelector {
                 tag: Some("html".to_string()),
+                pseudo_classes: count,
                 ..CompoundSelector::default()
             });
         }
-        if matches!(p_lower.as_str(), "link" | "visited") {
-            base = head;
-        } else {
-            return None;
-        }
-    }
+        (head, count)
+    } else {
+        (token, 0)
+    };
 
-    if base == "*" {
+    if base == "*" || (base.is_empty() && pseudo_count > 0) {
         return Some(CompoundSelector {
             universal: true,
+            pseudo_classes: pseudo_count,
             ..CompoundSelector::default()
         });
     }
 
-    let mut compound = CompoundSelector::default();
+    let mut compound = CompoundSelector {
+        pseudo_classes: pseudo_count,
+        ..CompoundSelector::default()
+    };
     let mut current = String::new();
     let mut mode = 't'; // 't' = tag, '#' = id, '.' = class
 
@@ -590,7 +700,9 @@ fn apply_declaration(
     prop: &str,
     raw_val: &str,
     base_font: f32,
+    root_font: f32,
     visibility: &mut VisibilityFlags,
+    css_display_none: &mut bool,
     hints: &mut LayoutHints,
     visual: &mut VisualStyle,
     explicit_text_color: &mut Option<CssColor>,
@@ -598,30 +710,75 @@ fn apply_declaration(
     explicit_font_bold: &mut Option<bool>,
     explicit_text_align: &mut Option<TextAlign>,
     explicit_display_inline: &mut Option<bool>,
+    css_display_none: &mut bool,
+    css_visibility_hidden: &mut bool,
+    css_clipped: &mut bool,
+    is_grid: &mut bool,
+    grid_cols: &mut usize,
 ) {
     let val = raw_val.trim().to_ascii_lowercase();
 
     match prop {
         "display" => match val.as_str() {
-            "none" => visibility.insert(VisibilityFlags::CLIPPED_OR_HIDDEN),
+            "none" => *css_display_none = true,
             "flex" | "-webkit-flex" | "-webkit-box" => {
+                *css_display_none = false;
+                *is_grid = false;
                 visual.flex_row = true;
                 *explicit_display_inline = Some(false);
             }
             "inline-flex" | "-webkit-inline-flex" | "-webkit-inline-box" => {
+                *css_display_none = false;
+                *is_grid = false;
                 visual.flex_row = true;
                 *explicit_display_inline = Some(true);
             }
+            "grid" => {
+                *css_display_none = false;
+                *is_grid = true;
+                *explicit_display_inline = Some(false);
+            }
+            "inline-grid" => {
+                *css_display_none = false;
+                *is_grid = true;
+                *explicit_display_inline = Some(true);
+            }
             "inline" | "inline-block" | "inline-box" => {
+                *css_display_none = false;
+                *is_grid = false;
                 visual.flex_row = false;
                 *explicit_display_inline = Some(true);
             }
-            "block" | "list-item" | "table" => {
+            "block" | "list-item" | "table" | "table-row" | "table-cell" => {
+                *css_display_none = false;
+                *is_grid = false;
                 visual.flex_row = false;
                 *explicit_display_inline = Some(false);
             }
             _ => {}
         },
+        "grid-template-columns" => {
+            *grid_cols = count_grid_template_columns(&val);
+        }
+        "grid-template" => {
+            if let Some((_, cols)) = val.split_once('/') {
+                *grid_cols = count_grid_template_columns(cols);
+            }
+        }
+        "clip" => {
+            if val == "auto" {
+                *css_clipped = false;
+            } else if is_zero_or_1px_clip_rect(&val, base_font, root_font) {
+                *css_clipped = true;
+            }
+        }
+        "clip-path" => {
+            if val == "none" {
+                *css_clipped = false;
+            } else if val == "inset(50%)" || val == "inset(100%)" {
+                *css_clipped = true;
+            }
+        }
         "flex-direction" => match val.as_str() {
             "row" => {
                 visual.flex_row = true;
@@ -673,12 +830,16 @@ fn apply_declaration(
             _ => {}
         },
         "gap" | "column-gap" | "row-gap" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.gap_px = px.clamp(0, i32::from(u16::MAX)) as u16;
             }
         }
-        "visibility" if matches!(val.as_str(), "hidden" | "collapse") => {
-            visibility.insert(VisibilityFlags::CLIPPED_OR_HIDDEN);
+        "visibility" => {
+            if matches!(val.as_str(), "hidden" | "collapse") {
+                *css_visibility_hidden = true;
+            } else if val == "visible" {
+                *css_visibility_hidden = false;
+            }
         }
         "opacity" => {
             let numeric = val.strip_suffix('%').unwrap_or(&val).trim();
@@ -692,7 +853,17 @@ fn apply_declaration(
             if is_tiny_font_size(&val) {
                 visibility.insert(VisibilityFlags::TINY_FONT);
             }
-            if let Some(px) = parse_length_px(&val, base_font)
+            let px_opt = if let Some(pct_str) = val.strip_suffix('%') {
+                pct_str
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|p| p.is_finite() && *p > 0.0)
+                    .map(|p| ((p / 100.0) * base_font).round() as i32)
+            } else {
+                parse_length_px_with_root(&val, base_font, root_font)
+            };
+            if let Some(px) = px_opt
                 && px > 0
             {
                 hints.font_size_px = Some(px.clamp(1, i32::from(u16::MAX)) as u16);
@@ -741,7 +912,7 @@ fn apply_declaration(
                 visual.border_color = None;
             } else {
                 for token in val.split_whitespace() {
-                    if let Some(px) = parse_length_px(token, base_font) {
+                    if let Some(px) = parse_length_px_with_root(token, base_font, root_font) {
                         visual.border_width_px = px.clamp(0, i32::from(u8::MAX)) as u8;
                     }
                 }
@@ -754,7 +925,7 @@ fn apply_declaration(
             }
         }
         "border-width" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.border_width_px = px.clamp(0, i32::from(u8::MAX)) as u8;
             }
         }
@@ -765,96 +936,106 @@ fn apply_declaration(
         }
         "border-radius" => {
             let first = val.split_whitespace().next().unwrap_or(&val);
-            if let Some(px) = parse_length_px(first, base_font) {
+            if let Some(px) = parse_length_px_with_root(first, base_font, root_font) {
                 visual.border_radius_px = px.clamp(0, i32::from(u16::MAX)) as u16;
             }
         }
         "padding" => {
-            if let Some(edges) = parse_edges_shorthand(&val, base_font).map(|(e, _)| e) {
+            if let Some(edges) =
+                parse_edges_shorthand(&val, base_font, root_font).map(|(e, _)| e)
+            {
                 visual.padding = edges;
             }
         }
         "padding-top" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.padding.top = px.max(0);
             }
         }
         "padding-right" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.padding.right = px.max(0);
             }
         }
         "padding-bottom" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.padding.bottom = px.max(0);
             }
         }
         "padding-left" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.padding.left = px.max(0);
             }
         }
         "margin" => {
-            if let Some((edges, x_auto)) = parse_edges_shorthand(&val, base_font) {
+            if let Some((edges, x_auto)) = parse_edges_shorthand(&val, base_font, root_font) {
                 visual.margin = edges;
                 visual.margin_x_auto = x_auto;
             }
         }
         "margin-top" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.margin.top = px;
             }
         }
         "margin-right" => {
             if val == "auto" {
                 visual.margin_x_auto = true;
-            } else if let Some(px) = parse_length_px(&val, base_font) {
+            } else if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.margin.right = px;
             }
         }
         "margin-bottom" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.margin.bottom = px;
             }
         }
         "margin-left" => {
             if val == "auto" {
                 visual.margin_x_auto = true;
-            } else if let Some(px) = parse_length_px(&val, base_font) {
+            } else if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 visual.margin.left = px;
             }
         }
         "width" => {
-            if let Some(pct_str) = val.strip_suffix('%')
+            if val == "auto" {
+                hints.width_px = None;
+                visual.width_percent = None;
+            } else if let Some(pct_str) = val.strip_suffix('%')
                 && let Ok(pct) = pct_str.trim().parse::<f32>()
                 && pct.is_finite()
                 && pct > 0.0
             {
+                hints.width_px = None;
                 visual.width_percent = Some(pct.round().clamp(1.0, 100.0) as u8);
-            } else if let Some(px) = parse_length_px(&val, base_font) {
+            } else if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 hints.width_px = Some(px);
                 visual.width_percent = None;
             }
         }
         "max-width" => {
-            if let Some(px) = parse_length_px(&val, base_font)
+            if val == "none" {
+                visual.max_width_px = None;
+            } else if let Some(px) = parse_length_px_with_root(&val, base_font, root_font)
                 && px > 0
             {
                 visual.max_width_px = Some(px);
             }
         }
         "height" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if val == "auto" {
+                hints.height_px = None;
+            } else if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 hints.height_px = Some(px);
             }
         }
         "left" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 hints.left_px = Some(px);
             }
         }
         "top" => {
-            if let Some(px) = parse_length_px(&val, base_font) {
+            if let Some(px) = parse_length_px_with_root(&val, base_font, root_font) {
                 hints.top_px = Some(px);
             }
         }
@@ -877,7 +1058,103 @@ fn apply_declaration(
     }
 }
 
-fn parse_edges_shorthand(val: &str, base_font: f32) -> Option<(EdgesPx, bool)> {
+fn count_grid_template_columns(raw: &str) -> usize {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "none" {
+        return 0;
+    }
+
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut tok_start: Option<usize> = None;
+
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
+                depth += 1;
+            }
+            ')' => depth = depth.saturating_sub(1),
+            '[' => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
+                bracket_depth += 1;
+            }
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            c if c.is_ascii_whitespace() && depth == 0 && bracket_depth == 0 => {
+                if let Some(start) = tok_start.take() {
+                    tokens.push(&trimmed[start..idx]);
+                }
+            }
+            _ => {
+                if tok_start.is_none() {
+                    tok_start = Some(idx);
+                }
+            }
+        }
+    }
+    if let Some(start) = tok_start {
+        tokens.push(&trimmed[start..]);
+    }
+
+    let mut cols = 0usize;
+    for tok in tokens {
+        if tok.starts_with('[') && tok.ends_with(']') {
+            continue;
+        }
+        if let Some(inner) = tok
+            .strip_prefix("repeat(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let count_arg = inner.split(',').next().unwrap_or("").trim();
+            if let Ok(n) = count_arg.parse::<usize>() {
+                cols += n;
+            } else if matches!(count_arg, "auto-fill" | "auto-fit") {
+                cols += 2;
+            } else {
+                cols += 1;
+            }
+        } else {
+            cols += 1;
+        }
+    }
+    cols
+}
+
+fn is_zero_or_1px_clip_rect(val: &str, base_font: f32, root_font: f32) -> bool {
+    let Some(inner) = val
+        .strip_prefix("rect(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.len() != 4 || parts.contains(&"auto") {
+        return false;
+    }
+    let Some(top) = parse_length_px_with_root(parts[0], base_font, root_font) else {
+        return false;
+    };
+    let Some(right) = parse_length_px_with_root(parts[1], base_font, root_font) else {
+        return false;
+    };
+    let Some(bottom) = parse_length_px_with_root(parts[2], base_font, root_font) else {
+        return false;
+    };
+    let Some(left) = parse_length_px_with_root(parts[3], base_font, root_font) else {
+        return false;
+    };
+    (right - left) <= 1 && (bottom - top) <= 1
+}
+
+fn parse_edges_shorthand(val: &str, base_font: f32, root_font: f32) -> Option<(EdgesPx, bool)> {
     let tokens: Vec<&str> = val.split_whitespace().collect();
     if tokens.is_empty() || tokens.len() > 4 {
         return None;
@@ -890,7 +1167,7 @@ fn parse_edges_shorthand(val: &str, base_font: f32) -> Option<(EdgesPx, bool)> {
             nums.push(0);
             autos.push(true);
         } else {
-            nums.push(parse_length_px(tok, base_font)?);
+            nums.push(parse_length_px_with_root(tok, base_font, root_font)?);
             autos.push(false);
         }
     }
@@ -931,6 +1208,10 @@ fn parse_edges_shorthand(val: &str, base_font: f32) -> Option<(EdgesPx, bool)> {
 }
 
 pub fn parse_length_px(val: &str, base_font: f32) -> Option<i32> {
+    parse_length_px_with_root(val, base_font, DEFAULT_BASE_FONT_PX)
+}
+
+fn parse_length_px_with_root(val: &str, base_font: f32, root_font: f32) -> Option<i32> {
     let trimmed = val.trim();
     if trimmed == "0" {
         return Some(0);
@@ -943,7 +1224,7 @@ pub fn parse_length_px(val: &str, base_font: f32) -> Option<i32> {
         let parsed = num.trim().parse::<f32>().ok()?;
         return parsed
             .is_finite()
-            .then_some((parsed * DEFAULT_BASE_FONT_PX).round() as i32);
+            .then_some((parsed * root_font).round() as i32);
     }
     if let Some(num) = trimmed.strip_suffix("em") {
         let parsed = num.trim().parse::<f32>().ok()?;
@@ -1242,6 +1523,124 @@ mod tests {
             &InheritedStyle::default(),
         );
         assert!(computed.visibility.contains(VisibilityFlags::LOW_CONTRAST));
+        assert!(!computed.visibility.is_human_readable());
+    }
+
+    #[test]
+    fn a_link_not_overridden_by_a_visited() {
+        let css = r#"
+            a:link { color: #000000; }
+            a:visited { color: #828282; }
+        "#;
+        let sheet = Stylesheet::parse(&[css.to_string()]);
+        let link = ElementMatchInfo {
+            tag: "a".to_string(),
+            id: None,
+            classes: vec![],
+        };
+        let computed = sheet.compute_style(
+            &[],
+            &link,
+    fn display_block_overrides_earlier_display_none() {
+        let sheet = Stylesheet::parse(&["div { display: none; }".to_string()]);
+        let div_el = ElementMatchInfo {
+            tag: "div".to_string(),
+            id: None,
+            classes: vec![],
+        };
+
+        let hidden_only = sheet.compute_style(
+            &[],
+            &div_el,
+            None,
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            &InheritedStyle::default(),
+        );
+        assert_eq!(
+            computed.visual_style.text_color,
+            Some(CssColor::rgb(0, 0, 0))
+        );
+    }
+
+    #[test]
+    fn width_auto_clears_width_percent_and_rem_uses_root_font() {
+        let css = r#"
+            html { font-size: 75%; }
+            .w-100 { width: 100%; }
+            @media screen and (min-width: 30em) and (max-width: 60em) {
+                .nav-item { padding-left: 99px; }
+            }
+            @media screen and (min-width: 60em) {
+                .w-auto-l { width: auto; }
+                .ph4-ns { padding-left: 2rem; padding-right: 2rem; }
+            }
+        "#;
+        let sheet = Stylesheet::parse(&[css.to_string()]);
+        let html_el = ElementMatchInfo {
+            tag: "html".to_string(),
+            id: None,
+            classes: vec![],
+        };
+        let html_computed = sheet.compute_style(
+            &[],
+            &html_el,
+            None,
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            &InheritedStyle::default(),
+        );
+        assert_eq!(html_computed.next_inherited.root_font_size_px, Some(12));
+
+        let nav_item = ElementMatchInfo {
+            tag: "li".to_string(),
+            id: None,
+            classes: vec![
+                "w-100".to_string(),
+                "w-auto-l".to_string(),
+                "ph4-ns".to_string(),
+                "nav-item".to_string(),
+            ],
+        };
+        let computed = sheet.compute_style(
+            &[html_el],
+            &nav_item,
+            None,
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            &html_computed.next_inherited,
+        );
+        assert_eq!(computed.visual_style.width_percent, None);
+        assert_eq!(computed.layout_hints.width_px, None);
+        assert_eq!(computed.visual_style.padding.left, 24);
+        assert_eq!(computed.visual_style.padding.right, 24);
+    }
+
+    #[test]
+    fn not_focus_hides_skip_link() {
+        let css = r#"
+            .mw-jump-link:not(:focus) {
+                display: block;
+                position: absolute;
+                clip: rect(1px, 1px, 1px, 1px);
+                width: 1px;
+                height: 1px;
+                overflow: hidden;
+            }
+        "#;
+        let sheet = Stylesheet::parse(&[css.to_string()]);
+        let skip = ElementMatchInfo {
+            tag: "a".to_string(),
+            id: None,
+            classes: vec!["mw-jump-link".to_string()],
+        };
+        let computed = sheet.compute_style(
+            &[],
+            &skip,
+            None,
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            &InheritedStyle::default(),
+        );
+        assert!(computed
+            .visibility
+            .contains(VisibilityFlags::CLIPPED_OR_HIDDEN));
         assert!(!computed.visibility.is_human_readable());
     }
 }

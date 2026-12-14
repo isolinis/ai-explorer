@@ -122,7 +122,7 @@ impl LayoutTree {
 pub fn compute_layout(graph: &mut SemanticGraph, viewport: Viewport) -> Result<LayoutTree> {
     let mut taffy: TaffyTree<()> = TaffyTree::new();
     let mut semantic_to_taffy = HashMap::with_capacity(graph.nodes.len());
-    let mut taffy_parent_wrapper: HashMap<SemanticNodeId, NodeId> = HashMap::new();
+    let mut taffy_parent_wrapper: HashMap<SemanticNodeId, Vec<NodeId>> = HashMap::new();
 
     let root_taffy = build_taffy_subtree(
         graph,
@@ -280,7 +280,7 @@ fn build_taffy_subtree(
     active_table: Option<&TableLayoutPlan>,
     taffy: &mut TaffyTree<()>,
     semantic_to_taffy: &mut HashMap<SemanticNodeId, NodeId>,
-    taffy_parent_wrapper: &mut HashMap<SemanticNodeId, NodeId>,
+    taffy_parent_wrapper: &mut HashMap<SemanticNodeId, Vec<NodeId>>,
 ) -> Result<NodeId> {
     let node = graph
         .get(semantic_id)
@@ -301,15 +301,17 @@ fn build_taffy_subtree(
         own_pad_x
     };
 
-    let base_w = cell_override_w
+    let mut base_w = cell_override_w
         .or_else(|| node.layout_hints.width_px.map(|w| (w.max(0)) as f32))
         .or_else(|| {
             node.visual_style
                 .width_percent
                 .map(|pct| available_width * (f32::from(pct) / 100.0))
         })
-        .or_else(|| node.visual_style.max_width_px.map(|w| (w.max(0)) as f32))
         .unwrap_or(available_width);
+    if let Some(mw) = node.visual_style.max_width_px.filter(|&w| w > 0) {
+        base_w = base_w.min(mw as f32);
+    }
     let child_available_width = (base_w - effective_pad_x).max(32.0);
 
     // Si este nodo es una <table>, planificar anchos unificados para todas sus columnas
@@ -334,155 +336,58 @@ fn build_taffy_subtree(
         && node.visual_style.width_percent.is_none()
         && cell_override_w.is_none();
 
-    let mut taffy_children = Vec::with_capacity(node.children.len());
     let group_inline_runs = !node.visual_style.flex_row
         && !node.visual_style.is_table_row
         && !matches!(node.role, SemanticRole::Table);
+    let is_main_vertical_grid = matches!(node.role, SemanticRole::MainContent)
+        && node.visual_style.flex_row
+        && node.children.len() >= 3
+        && node.children.iter().any(|&cid| {
+            graph.get(cid).is_some_and(|c| {
+                !c.visual_style.is_inline && !matches!(c.role, SemanticRole::Text)
+            })
+        });
+    let effective_flex_row = node.visual_style.flex_row && !is_main_vertical_grid;
 
-    if group_inline_runs {
-        let mut idx = 0usize;
-        while idx < node.children.len() {
-            let child_id = node.children[idx];
-            let child_is_inline = graph
-                .get(child_id)
-                .is_some_and(is_inline_flow_node);
-
-            if child_is_inline {
-                let run_start = idx;
-                let mut visible_run: Vec<SemanticNodeId> = Vec::new();
-                while idx < node.children.len() {
-                    let cid = node.children[idx];
-                    let Some(cnode) = graph.get(cid) else {
-                        break;
-                    };
-                    if !cnode.visibility.is_human_readable() {
-                        // Los nodos ocultos (e.g. <input type="hidden">) no rompen una fila inline
-                        idx += 1;
-                        continue;
-                    }
-                    if is_inline_flow_node(cnode) {
-                        visible_run.push(cid);
-                        idx += 1;
-                    } else {
-                        break;
-                    }
-                }
-
-                if visible_run.len() >= 2 {
-                    let mut row_taffy_children = Vec::with_capacity(idx - run_start);
-                    for &cid in &node.children[run_start..idx] {
-                        let c_taffy = build_taffy_subtree(
-                            graph,
-                            cid,
-                            font_size,
-                            child_available_width,
-                            true,
-                            centers_children,
-                            true,
-                            next_table_plan,
-                            taffy,
-                            semantic_to_taffy,
-                            taffy_parent_wrapper,
-                        )?;
-                        row_taffy_children.push(c_taffy);
-                    }
-
-                    let row_centered = centers_children
-                        || node.visual_style.text_align == TextAlign::Center
-                        || node.visual_style.justify_content == JustifyContentMode::Center;
-                    let row_right = node.visual_style.text_align == TextAlign::Right
-                        || node.visual_style.justify_content == JustifyContentMode::End;
-                    let has_explicit_horizontal_margins = visible_run.iter().any(|&cid| {
-                        graph.get(cid).is_some_and(|n| {
-                            n.visual_style.margin.left > 0
-                                || n.visual_style.margin.right > 0
-                                || n.visual_style.padding.left > 0
-                                || n.visual_style.padding.right > 0
-                        })
-                    });
-                    let inline_gap = if has_explicit_horizontal_margins {
-                        4.0
-                    } else {
-                        6.0
-                    };
-
-                    let row_style = Style {
-                        display: Display::Flex,
-                        flex_direction: FlexDirection::Row,
-                        flex_wrap: FlexWrap::Wrap,
-                        align_items: Some(AlignItems::Center),
-                        justify_content: if row_centered {
-                            Some(JustifyContent::Center)
-                        } else if row_right {
-                            Some(JustifyContent::FlexEnd)
-                        } else {
-                            None
-                        },
-                        gap: Size {
-                            width: LengthPercentage::Length(inline_gap),
-                            height: LengthPercentage::Length(4.0),
-                        },
-                        size: Size {
-                            width: if self_shrink_to_fit || parent_flex_row {
-                                Dimension::Auto
-                            } else {
-                                Dimension::Percent(1.0)
-                            },
-                            height: Dimension::Auto,
-                        },
-                        ..Style::default()
-                    };
-                    let wrapper_id = taffy
-                        .new_with_children(row_style, &row_taffy_children)
-                        .map_err(|err| anyhow!("failed to insert inline row wrapper: {err:?}"))?;
-                    for &cid in &node.children[run_start..idx] {
-                        taffy_parent_wrapper.insert(cid, wrapper_id);
-                    }
-                    taffy_children.push(wrapper_id);
-                } else {
-                    for &cid in &node.children[run_start..idx] {
-                        let c_taffy = build_taffy_subtree(
-                            graph,
-                            cid,
-                            font_size,
-                            child_available_width,
-                            node.visual_style.flex_row,
-                            centers_children,
-                            self_shrink_to_fit,
-                            next_table_plan,
-                            taffy,
-                            semantic_to_taffy,
-                            taffy_parent_wrapper,
-                        )?;
-                        taffy_children.push(c_taffy);
-                    }
-                }
-            } else {
-                let c_taffy = build_taffy_subtree(
-                    graph,
-                    child_id,
-                    font_size,
-                    child_available_width,
-                    node.visual_style.flex_row,
-                    centers_children,
-                    self_shrink_to_fit,
-                    next_table_plan,
-                    taffy,
-                    semantic_to_taffy,
-                    taffy_parent_wrapper,
-                )?;
-                taffy_children.push(c_taffy);
-                idx += 1;
-            }
-        }
+    let taffy_children = if group_inline_runs || is_main_vertical_grid {
+        build_flow_children(
+            graph,
+            &node.children,
+            node.visual_style.text_align,
+            node.visual_style.justify_content,
+            font_size,
+            child_available_width,
+            parent_flex_row,
+            centers_children,
+            self_shrink_to_fit,
+            next_table_plan,
+            true,
+            taffy,
+            semantic_to_taffy,
+            taffy_parent_wrapper,
+        )?
+    } else if effective_flex_row && !node.visual_style.is_table_row {
+        build_flex_row_children(
+            graph,
+            node,
+            font_size,
+            child_available_width,
+            centers_children,
+            self_shrink_to_fit,
+            next_table_plan,
+            taffy,
+            semantic_to_taffy,
+            taffy_parent_wrapper,
+        )?
     } else {
+        let mut children = Vec::with_capacity(node.children.len());
         for &child_id in &node.children {
             let child_taffy = build_taffy_subtree(
                 graph,
                 child_id,
                 font_size,
                 child_available_width,
-                node.visual_style.flex_row,
+                effective_flex_row,
                 centers_children,
                 self_shrink_to_fit,
                 next_table_plan,
@@ -490,11 +395,12 @@ fn build_taffy_subtree(
                 semantic_to_taffy,
                 taffy_parent_wrapper,
             )?;
-            taffy_children.push(child_taffy);
+            children.push(child_taffy);
         }
-    }
+        children
+    };
 
-    let style = style_for_node(
+    let mut style = style_for_node(
         graph,
         node,
         font_size,
@@ -506,12 +412,912 @@ fn build_taffy_subtree(
         cell_override_w,
         active_table.map_or(0.0, |p| p.cell_padding_px),
     );
+    if is_main_vertical_grid {
+        style.flex_direction = FlexDirection::Column;
+        style.flex_wrap = FlexWrap::NoWrap;
+    } else if effective_flex_row
+        && !node.visual_style.is_table_row
+        && should_keep_nav_row_single_line(graph, node, font_size, child_available_width)
+    {
+        style.flex_wrap = FlexWrap::NoWrap;
+    }
     let taffy_id = taffy
         .new_with_children(style, &taffy_children)
         .map_err(|err| anyhow!("failed to insert taffy node: {err:?}"))?;
     semantic_to_taffy.insert(semantic_id, taffy_id);
 
     Ok(taffy_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_flex_row_children(
+    graph: &SemanticGraph,
+    parent: &SemanticNode,
+    font_size: f32,
+    child_available_width: f32,
+    centers_children: bool,
+    self_shrink_to_fit: bool,
+    next_table_plan: Option<&TableLayoutPlan>,
+    taffy: &mut TaffyTree<()>,
+    semantic_to_taffy: &mut HashMap<SemanticNodeId, NodeId>,
+    taffy_parent_wrapper: &mut HashMap<SemanticNodeId, Vec<NodeId>>,
+) -> Result<Vec<NodeId>> {
+    let active_children: Vec<SemanticNodeId> = parent
+        .children
+        .iter()
+        .copied()
+        .filter(|&cid| {
+            graph.get(cid).is_some_and(|c| {
+                c.visibility.is_human_readable()
+                    && !c.layout_hints.position_absolute
+                    && (subtree_has_renderable_content(graph, cid)
+                        || c.layout_hints.width_px.is_some()
+                        || c.layout_hints.height_px.is_some())
+            })
+        })
+        .collect();
+
+    let n = active_children.len();
+    let mut per_child_avail: HashMap<SemanticNodeId, f32> = HashMap::new();
+    let mut explicit_taffy_width: HashMap<SemanticNodeId, Dimension> = HashMap::new();
+    let mut main_col_layout_mode = false;
+
+    let all_100_percent = n >= 2
+        && active_children.iter().all(|&cid| {
+            graph
+                .get(cid)
+                .is_some_and(|c| c.visual_style.width_percent == Some(100))
+        });
+
+    if n >= 2 {
+        let gap_px = f32::from(parent.visual_style.gap_px);
+        let main_idx_opt = active_children
+            .iter()
+            .position(|&cid| subtree_contains_main_content(graph, cid));
+
+        if let Some(main_idx) = main_idx_opt {
+            main_col_layout_mode = true;
+            let mut row_cols_count = 1usize;
+            let mut sidebar_sum = 0.0_f32;
+            for &cid in &active_children[..main_idx] {
+                row_cols_count += 1;
+                let cnode = graph.get(cid);
+                let col_w = cnode
+                    .and_then(|c| c.layout_hints.width_px.filter(|&w| w > 0).map(|w| w as f32))
+                    .unwrap_or_else(|| {
+                        estimate_subtree_intrinsic_width(graph, cid, font_size).clamp(160.0, 220.0)
+                    });
+                let margin_x = cnode.map_or(0.0, |c| {
+                    (c.visual_style.margin.left.max(0) + c.visual_style.margin.right.max(0)) as f32
+                });
+                sidebar_sum += col_w + margin_x;
+                per_child_avail.insert(cid, col_w);
+                explicit_taffy_width.insert(cid, Dimension::Length(col_w));
+            }
+            let row_gaps = gap_px * (row_cols_count.saturating_sub(1) as f32);
+            let main_cid = active_children[main_idx];
+            let main_margin_x = graph.get(main_cid).map_or(0.0, |c| {
+                (c.visual_style.margin.left.max(0) + c.visual_style.margin.right.max(0)) as f32
+            });
+            let main_w = (child_available_width - sidebar_sum - row_gaps - main_margin_x - 2.0)
+                .max(260.0);
+            per_child_avail.insert(main_cid, main_w);
+            explicit_taffy_width.insert(main_cid, Dimension::Length(main_w));
+
+            for &cid in &active_children[(main_idx + 1)..] {
+                if let Some(cnode) = graph.get(cid)
+                    && cnode.layout_hints.width_px.is_none()
+                    && cnode.visual_style.width_percent.is_none_or(|p| p >= 100)
+                {
+                    per_child_avail.insert(cid, child_available_width);
+                    explicit_taffy_width.insert(cid, Dimension::Percent(1.0));
+                }
+            }
+        } else {
+            let total_gap = gap_px * (n.saturating_sub(1) as f32);
+            let mut explicit_w: Vec<Option<f32>> = Vec::with_capacity(n);
+            let mut intrinsic_w: Vec<f32> = Vec::with_capacity(n);
+            let mut is_compact_item: Vec<bool> = Vec::with_capacity(n);
+
+            for &cid in &active_children {
+                let Some(cnode) = graph.get(cid) else {
+                    explicit_w.push(None);
+                    intrinsic_w.push(0.0);
+                    is_compact_item.push(true);
+                    continue;
+                };
+                let exp = cnode
+                    .layout_hints
+                    .width_px
+                    .filter(|&w| w > 0)
+                    .map(|w| w as f32)
+                    .or_else(|| {
+                        cnode
+                            .visual_style
+                            .width_percent
+                            .filter(|&pct| pct < 100)
+                            .map(|pct| child_available_width * (f32::from(pct) / 100.0))
+                    });
+                let intr = estimate_subtree_intrinsic_width(graph, cid, font_size);
+                let has_block_child = cnode.children.iter().any(|&gc| {
+                    graph.get(gc).is_some_and(|g| {
+                        g.visibility.is_human_readable()
+                            && !g.visual_style.is_inline
+                            && !matches!(g.role, SemanticRole::Text)
+                    })
+                });
+                let compact = !has_block_child
+                    && cnode.visual_style.width_percent.is_none()
+                    && cnode.visual_style.flex_grow == 0
+                    && intr <= 220.0;
+                explicit_w.push(exp);
+                intrinsic_w.push(intr);
+                is_compact_item.push(compact);
+            }
+
+            let total_est: f32 = (0..n)
+                .map(|i| explicit_w[i].unwrap_or(intrinsic_w[i]))
+                .sum::<f32>()
+                + total_gap;
+
+            if total_est <= child_available_width {
+                for (i, &cid) in active_children.iter().enumerate() {
+                    let has_pct = graph
+                        .get(cid)
+                        .is_some_and(|c| c.visual_style.width_percent.is_some_and(|p| p < 100));
+                    let w = if has_pct {
+                        child_available_width
+                    } else if let Some(exp) = explicit_w[i] {
+                        exp
+                    } else if is_compact_item[i] {
+                        child_available_width
+                    } else {
+                        let other_sum: f32 = (0..n)
+                            .filter(|&j| j != i)
+                            .map(|j| explicit_w[j].unwrap_or(intrinsic_w[j]))
+                            .sum();
+                        (child_available_width - other_sum - total_gap).max(160.0)
+                    };
+                    per_child_avail.insert(cid, w);
+                }
+            } else {
+                let fixed_sum: f32 = explicit_w.iter().flatten().sum::<f32>() + total_gap;
+                let compact_sum: f32 = (0..n)
+                    .filter(|&i| explicit_w[i].is_none() && is_compact_item[i])
+                    .map(|i| intrinsic_w[i])
+                    .sum();
+                let flex_items: Vec<usize> = (0..n)
+                    .filter(|&i| {
+                        explicit_w[i].is_none() && !is_compact_item[i] && intrinsic_w[i] > 0.0
+                    })
+                    .collect();
+                let flex_count = flex_items.len();
+                let rem = (child_available_width - fixed_sum - compact_sum)
+                    .max(160.0 * (flex_count.max(1) as f32));
+                let flex_intrinsic_sum: f32 = flex_items
+                    .iter()
+                    .map(|&i| intrinsic_w[i].max(160.0))
+                    .sum();
+
+                for (i, &cid) in active_children.iter().enumerate() {
+                    let has_pct = graph
+                        .get(cid)
+                        .is_some_and(|c| c.visual_style.width_percent.is_some_and(|p| p < 100));
+                    let w = if has_pct {
+                        child_available_width
+                    } else if let Some(exp) = explicit_w[i] {
+                        exp
+                    } else if is_compact_item[i] {
+                        intrinsic_w[i].max(240.0)
+                    } else if intrinsic_w[i] <= 0.0 {
+                        0.0
+                    } else if flex_intrinsic_sum > 0.0 {
+                        (rem * (intrinsic_w[i].max(160.0) / flex_intrinsic_sum)).max(160.0)
+                    } else {
+                        child_available_width
+                    };
+                    per_child_avail.insert(cid, w);
+                }
+            }
+        }
+    }
+
+    let mut compact_nav_pad_scale: Option<f32> = None;
+    if !main_col_layout_mode
+        && n >= 2
+        && should_keep_nav_row_single_line(graph, parent, font_size, child_available_width)
+    {
+        let gap_px = f32::from(parent.visual_style.gap_px);
+        let total_gap = gap_px * (n.saturating_sub(1) as f32);
+        let sum_w: f32 = active_children
+            .iter()
+            .map(|&cid| estimate_subtree_intrinsic_width(graph, cid, font_size))
+            .sum::<f32>()
+            + total_gap;
+        if sum_w > child_available_width || sum_w > 840.0 {
+            compact_nav_pad_scale = Some(0.60);
+        }
+    }
+
+    let mut children = Vec::with_capacity(parent.children.len());
+    for &child_id in &parent.children {
+        let avail = per_child_avail
+            .get(&child_id)
+            .copied()
+            .unwrap_or(child_available_width);
+        let child_taffy = build_taffy_subtree(
+            graph,
+            child_id,
+            font_size,
+            avail,
+            true,
+            centers_children,
+            self_shrink_to_fit,
+            next_table_plan,
+            taffy,
+            semantic_to_taffy,
+            taffy_parent_wrapper,
+        )?;
+
+        if let Some(scale) = compact_nav_pad_scale
+            && let Ok(mut c_style) = taffy.style(child_taffy).cloned()
+        {
+            if let LengthPercentage::Length(pl) = c_style.padding.left
+                && pl > 8.0
+            {
+                c_style.padding.left = LengthPercentage::Length((pl * scale).max(6.0));
+            }
+            if let LengthPercentage::Length(pr) = c_style.padding.right
+                && pr > 8.0
+            {
+                c_style.padding.right = LengthPercentage::Length((pr * scale).max(6.0));
+            }
+            c_style.flex_shrink = 1.0;
+            let _ = taffy.set_style(child_taffy, c_style);
+        }
+
+        if n >= 2
+            && let Some(cnode) = graph.get(child_id)
+            && cnode.visibility.is_human_readable()
+            && !cnode.layout_hints.position_absolute
+        {
+            if !active_children.contains(&child_id) {
+                if let Ok(mut c_style) = taffy.style(child_taffy).cloned() {
+                    c_style.display = Display::None;
+                    let _ = taffy.set_style(child_taffy, c_style);
+                }
+            } else if let Some(&forced_dim) = explicit_taffy_width.get(&child_id) {
+                if let Ok(mut c_style) = taffy.style(child_taffy).cloned() {
+                    c_style.size.width = forced_dim;
+                    if main_col_layout_mode && subtree_contains_main_content(graph, child_id) {
+                        c_style.flex_grow = 1.0;
+                        c_style.flex_shrink = 1.0;
+                        c_style.min_size.width = Dimension::Length(0.0);
+                    }
+                    let _ = taffy.set_style(child_taffy, c_style);
+                }
+            } else if !cnode.visual_style.is_inline
+                && matches!(
+                    cnode.role,
+                    SemanticRole::Container
+                        | SemanticRole::MainContent
+                        | SemanticRole::Navigation
+                        | SemanticRole::Form
+                )
+            {
+                let has_block_child = cnode.children.iter().any(|&gc| {
+                    graph.get(gc).is_some_and(|g| {
+                        g.visibility.is_human_readable()
+                            && !g.visual_style.is_inline
+                            && !matches!(g.role, SemanticRole::Text)
+                    })
+                });
+                let is_flexible_column = cnode.visual_style.width_percent.is_some()
+                    || cnode.visual_style.flex_grow > 0
+                    || has_block_child;
+                if is_flexible_column && let Ok(mut c_style) = taffy.style(child_taffy).cloned() {
+                    c_style.flex_shrink = 1.0;
+                    c_style.min_size.width = Dimension::Length(0.0);
+                    if cnode.visual_style.width_percent == Some(100) && !all_100_percent {
+                        c_style.size.width = Dimension::Auto;
+                        c_style.flex_grow = c_style.flex_grow.max(1.0);
+                    }
+                    let _ = taffy.set_style(child_taffy, c_style);
+                }
+            }
+        }
+
+        children.push(child_taffy);
+    }
+
+    if main_col_layout_mode
+        && let Some(main_pos) = active_children
+            .iter()
+            .position(|&cid| subtree_contains_main_content(graph, cid))
+    {
+        let row_sem_ids: Vec<SemanticNodeId> = active_children[..=main_pos].to_vec();
+        let row_set: std::collections::HashSet<SemanticNodeId> =
+            row_sem_ids.iter().copied().collect();
+        let mut row_taffy_nodes = Vec::with_capacity(row_sem_ids.len());
+        let mut rest_taffy_nodes = Vec::new();
+        for (&cid, &t_id) in parent.children.iter().zip(children.iter()) {
+            if row_set.contains(&cid) {
+                row_taffy_nodes.push(t_id);
+            } else {
+                rest_taffy_nodes.push(t_id);
+            }
+        }
+        let row_style = Style {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::NoWrap,
+            align_items: Some(AlignItems::FlexStart),
+            gap: Size {
+                width: LengthPercentage::Length(f32::from(parent.visual_style.gap_px)),
+                height: LengthPercentage::Length(0.0),
+            },
+            size: Size {
+                width: Dimension::Percent(1.0),
+                height: Dimension::Auto,
+            },
+            ..Style::default()
+        };
+        let row_wrapper = taffy
+            .new_with_children(row_style, &row_taffy_nodes)
+            .map_err(|err| anyhow!("failed to insert main_col row_wrapper: {err:?}"))?;
+        for cid in row_sem_ids {
+            taffy_parent_wrapper
+                .entry(cid)
+                .or_default()
+                .push(row_wrapper);
+        }
+        let mut grouped = Vec::with_capacity(1 + rest_taffy_nodes.len());
+        grouped.push(row_wrapper);
+        grouped.extend(rest_taffy_nodes);
+        return Ok(grouped);
+    }
+
+    Ok(children)
+}
+
+fn should_keep_nav_row_single_line(
+    graph: &SemanticGraph,
+    node: &SemanticNode,
+    font_size: f32,
+    available_width: f32,
+) -> bool {
+    let active: Vec<SemanticNodeId> = node
+        .children
+        .iter()
+        .copied()
+        .filter(|&cid| {
+            graph.get(cid).is_some_and(|c| {
+                c.visibility.is_human_readable()
+                    && !c.layout_hints.position_absolute
+                    && (subtree_has_renderable_content(graph, cid)
+                        || c.layout_hints.width_px.is_some()
+                        || c.layout_hints.height_px.is_some())
+            })
+        })
+        .collect();
+    if active.len() < 2 {
+        return false;
+    }
+    let mut is_nav_ancestor = matches!(node.role, SemanticRole::Navigation);
+    let mut cur_parent = node.parent;
+    for _ in 0..3 {
+        let Some(pid) = cur_parent else { break };
+        let Some(pnode) = graph.get(pid) else { break };
+        if matches!(pnode.role, SemanticRole::Navigation) {
+            is_nav_ancestor = true;
+            break;
+        }
+        cur_parent = pnode.parent;
+    }
+    let all_compact = active.iter().all(|&cid| {
+        graph.get(cid).is_some_and(|c| {
+            let has_multi_block = c.children.iter().any(|&gc| {
+                graph.get(gc).is_some_and(|g| {
+                    g.visibility.is_human_readable()
+                        && !g.visual_style.is_inline
+                        && !matches!(g.role, SemanticRole::Text | SemanticRole::Link { .. })
+                })
+            });
+            !has_multi_block
+                && c.visual_style.width_percent.is_none()
+                && estimate_subtree_intrinsic_width(graph, cid, font_size) <= 220.0
+        })
+    });
+    if !(is_nav_ancestor && all_compact) && !(all_compact && active.len() >= 3) {
+        return false;
+    }
+    let gap = f32::from(node.visual_style.gap_px) * (active.len().saturating_sub(1) as f32);
+    let total: f32 = active
+        .iter()
+        .map(|&cid| estimate_subtree_intrinsic_width(graph, cid, font_size))
+        .sum::<f32>()
+        + gap;
+    if is_nav_ancestor && all_compact {
+        return total <= 1400.0;
+    }
+    total <= available_width * 1.25
+}
+
+fn subtree_has_renderable_content(graph: &SemanticGraph, node_id: SemanticNodeId) -> bool {
+    let Some(node) = graph.get(node_id) else {
+        return false;
+    };
+    if !node.visibility.is_human_readable() {
+        return false;
+    }
+    if node.visual_style.background_color.is_some() || node.visual_style.border_width_px > 0 {
+        return true;
+    }
+    match &node.role {
+        SemanticRole::Text => node.label.as_deref().is_some_and(|s| !s.trim().is_empty()),
+        SemanticRole::Image { .. }
+        | SemanticRole::TextInput { .. }
+        | SemanticRole::Button => true,
+        SemanticRole::Link { .. } => {
+            node.label.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || node
+                    .children
+                    .iter()
+                    .any(|&c| subtree_has_renderable_content(graph, c))
+        }
+        _ => node
+            .children
+            .iter()
+            .any(|&c| subtree_has_renderable_content(graph, c)),
+    }
+}
+
+fn subtree_contains_main_content(graph: &SemanticGraph, node_id: SemanticNodeId) -> bool {
+    let Some(node) = graph.get(node_id) else {
+        return false;
+    };
+    if !node.visibility.is_human_readable() {
+        return false;
+    }
+    if matches!(node.role, SemanticRole::MainContent) {
+        return true;
+    }
+    node.children
+        .iter()
+        .any(|&c| subtree_contains_main_content(graph, c))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_flow_children(
+    graph: &SemanticGraph,
+    slice: &[SemanticNodeId],
+    parent_text_align: TextAlign,
+    parent_justify: JustifyContentMode,
+    font_size: f32,
+    child_available_width: f32,
+    parent_flex_row: bool,
+    centers_children: bool,
+    self_shrink_to_fit: bool,
+    next_table_plan: Option<&TableLayoutPlan>,
+    allow_float_pairing: bool,
+    taffy: &mut TaffyTree<()>,
+    semantic_to_taffy: &mut HashMap<SemanticNodeId, NodeId>,
+    taffy_parent_wrapper: &mut HashMap<SemanticNodeId, Vec<NodeId>>,
+) -> Result<Vec<NodeId>> {
+    let mut taffy_children = Vec::with_capacity(slice.len());
+    let mut idx = 0usize;
+
+    while idx < slice.len() {
+        let child_id = slice[idx];
+
+        // Emparejar float: right (e.g. Wikipedia .infobox) junto a los párrafos siguientes
+        if allow_float_pairing
+            && child_available_width >= 420.0
+            && let Some(float_node) = graph.get(child_id)
+            && float_node.visibility.is_human_readable()
+            && float_node.visual_style.float_right
+            && !float_node.visual_style.flex_row
+            && !float_node.layout_hints.position_absolute
+        {
+            let mut end_idx = idx + 1;
+            while end_idx < slice.len() {
+                if let Some(next_node) = graph.get(slice[end_idx])
+                    && next_node.visibility.is_human_readable()
+                    && next_node.visual_style.float_right
+                    && !next_node.visual_style.flex_row
+                    && !next_node.layout_hints.position_absolute
+                {
+                    break;
+                }
+                end_idx += 1;
+            }
+
+            let has_visible_flow_following = slice[idx + 1..end_idx].iter().any(|&cid| {
+                graph.get(cid).is_some_and(|c| {
+                    c.visibility.is_human_readable() && !c.layout_hints.position_absolute
+                })
+            });
+
+            if has_visible_flow_following {
+                let float_gap = 16.0_f32;
+                let max_float_avail =
+                    (child_available_width - 200.0 - float_gap).clamp(160.0, 380.0);
+                let mut local_semantic_to_taffy = HashMap::new();
+                let mut local_wrappers: HashMap<SemanticNodeId, Vec<NodeId>> = HashMap::new();
+                let float_taffy = build_taffy_subtree(
+                    graph,
+                    child_id,
+                    font_size,
+                    max_float_avail,
+                    true,
+                    false,
+                    true,
+                    next_table_plan,
+                    taffy,
+                    &mut local_semantic_to_taffy,
+                    &mut local_wrappers,
+                )?;
+                let _ = taffy.compute_layout(
+                    float_taffy,
+                    Size {
+                        width: AvailableSpace::Definite(max_float_avail),
+                        height: AvailableSpace::MaxContent,
+                    },
+                );
+                let measured_float_w = taffy
+                    .layout(float_taffy)
+                    .map(|l| l.size.width)
+                    .unwrap_or_else(|_| {
+                        estimate_float_width(graph, child_id, font_size, child_available_width)
+                    })
+                    .max(120.0);
+                let left_col_width = child_available_width - measured_float_w - float_gap;
+
+                if left_col_width >= 200.0 {
+                    semantic_to_taffy.extend(local_semantic_to_taffy);
+                    for (sid, wids) in local_wrappers {
+                        taffy_parent_wrapper.entry(sid).or_default().extend(wids);
+                    }
+
+                    let mut flow_slice = Vec::new();
+                    let mut abs_siblings = Vec::new();
+                    for &cid in &slice[idx + 1..end_idx] {
+                        if graph
+                            .get(cid)
+                            .is_some_and(|c| c.layout_hints.position_absolute)
+                        {
+                            abs_siblings.push(cid);
+                        } else {
+                            flow_slice.push(cid);
+                        }
+                    }
+
+                    let left_col_taffy_children = build_flow_children(
+                        graph,
+                        &flow_slice,
+                        parent_text_align,
+                        parent_justify,
+                        font_size,
+                        left_col_width,
+                        false,
+                        centers_children,
+                        false,
+                        next_table_plan,
+                        false,
+                        taffy,
+                        semantic_to_taffy,
+                        taffy_parent_wrapper,
+                    )?;
+
+                    let left_col_style = Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Column,
+                        flex_wrap: FlexWrap::NoWrap,
+                        align_items: if centers_children {
+                            Some(AlignItems::Center)
+                        } else {
+                            None
+                        },
+                        flex_grow: 1.0,
+                        flex_shrink: 1.0,
+                        min_size: Size {
+                            width: Dimension::Length(0.0),
+                            height: Dimension::Auto,
+                        },
+                        max_size: Size {
+                            width: Dimension::Length(left_col_width),
+                            height: Dimension::Auto,
+                        },
+                        size: Size {
+                            width: Dimension::Length(left_col_width),
+                            height: Dimension::Auto,
+                        },
+                        ..Style::default()
+                    };
+                    let left_col_wrapper = taffy
+                        .new_with_children(left_col_style, &left_col_taffy_children)
+                        .map_err(|err| anyhow!("failed to insert float left_col_wrapper: {err:?}"))?;
+
+                    let row_style = Style {
+                        display: Display::Flex,
+                        flex_direction: FlexDirection::Row,
+                        flex_wrap: FlexWrap::NoWrap,
+                        align_items: Some(AlignItems::FlexStart),
+                        gap: Size {
+                            width: LengthPercentage::Length(float_gap),
+                            height: LengthPercentage::Length(0.0),
+                        },
+                        size: Size {
+                            width: Dimension::Percent(1.0),
+                            height: Dimension::Auto,
+                        },
+                        ..Style::default()
+                    };
+                    let row_wrapper = taffy
+                        .new_with_children(row_style, &[left_col_wrapper, float_taffy])
+                        .map_err(|err| anyhow!("failed to insert float row_wrapper: {err:?}"))?;
+
+                    for &cid in &flow_slice {
+                        let entry = taffy_parent_wrapper.entry(cid).or_default();
+                        entry.push(left_col_wrapper);
+                        entry.push(row_wrapper);
+                    }
+                    taffy_parent_wrapper
+                        .entry(child_id)
+                        .or_default()
+                        .push(row_wrapper);
+
+                    taffy_children.push(row_wrapper);
+
+                    for abs_cid in abs_siblings {
+                        let abs_taffy = build_taffy_subtree(
+                            graph,
+                            abs_cid,
+                            font_size,
+                            child_available_width,
+                            false,
+                            centers_children,
+                            self_shrink_to_fit,
+                            next_table_plan,
+                            taffy,
+                            semantic_to_taffy,
+                            taffy_parent_wrapper,
+                        )?;
+                        taffy_children.push(abs_taffy);
+                    }
+
+                    idx = end_idx;
+                    continue;
+                }
+                let _ = taffy.remove(float_taffy);
+            }
+        }
+
+        let child_is_inline = graph.get(child_id).is_some_and(is_inline_flow_node);
+        if child_is_inline {
+            let run_start = idx;
+            let mut visible_run: Vec<SemanticNodeId> = Vec::new();
+            while idx < slice.len() {
+                let cid = slice[idx];
+                let Some(cnode) = graph.get(cid) else {
+                    break;
+                };
+                if !cnode.visibility.is_human_readable() {
+                    idx += 1;
+                    continue;
+                }
+                if is_inline_flow_node(cnode) {
+                    visible_run.push(cid);
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if visible_run.len() >= 2 {
+                let mut row_taffy_children = Vec::with_capacity(idx - run_start);
+                let mut visible_taffy_pairs: Vec<(SemanticNodeId, NodeId)> =
+                    Vec::with_capacity(visible_run.len());
+                for &cid in &slice[run_start..idx] {
+                    let c_taffy = build_taffy_subtree(
+                        graph,
+                        cid,
+                        font_size,
+                        child_available_width,
+                        true,
+                        centers_children,
+                        true,
+                        next_table_plan,
+                        taffy,
+                        semantic_to_taffy,
+                        taffy_parent_wrapper,
+                    )?;
+                    row_taffy_children.push(c_taffy);
+                    if graph
+                        .get(cid)
+                        .is_some_and(|n| n.visibility.is_human_readable())
+                    {
+                        visible_taffy_pairs.push((cid, c_taffy));
+                    }
+                }
+
+                let row_centered = centers_children
+                    || parent_text_align == TextAlign::Center
+                    || parent_justify == JustifyContentMode::Center;
+                let row_right =
+                    parent_text_align == TextAlign::Right || parent_justify == JustifyContentMode::End;
+                let has_explicit_horizontal_margins = visible_run.iter().any(|&cid| {
+                    graph.get(cid).is_some_and(|n| {
+                        n.visual_style.margin.left > 0
+                            || n.visual_style.margin.right > 0
+                            || n.visual_style.padding.left > 0
+                            || n.visual_style.padding.right > 0
+                    })
+                });
+                let inline_gap = if has_explicit_horizontal_margins {
+                    4.0
+                } else {
+                    6.0
+                };
+
+                // Aplicar gap condicional entre pares visibles (suprimir junto a '(', ')', ',', '.', ':', ';')
+                for pair_idx in 0..visible_taffy_pairs.len().saturating_sub(1) {
+                    let (prev_id, prev_taffy) = visible_taffy_pairs[pair_idx];
+                    let (curr_id, _) = visible_taffy_pairs[pair_idx + 1];
+                    let prev_text = inline_node_edge_text(graph, prev_id);
+                    let curr_text = inline_node_edge_text(graph, curr_id);
+                    if !should_suppress_inline_gap(&prev_text, &curr_text)
+                        && let Ok(mut prev_style) = taffy.style(prev_taffy).cloned()
+                        && let LengthPercentageAuto::Length(m) = prev_style.margin.right
+                    {
+                        prev_style.margin.right = LengthPercentageAuto::Length(m + inline_gap);
+                        let _ = taffy.set_style(prev_taffy, prev_style);
+                    }
+                }
+
+                let row_style = Style {
+                    display: Display::Flex,
+                    flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
+                    align_items: Some(AlignItems::Center),
+                    justify_content: if row_centered {
+                        Some(JustifyContent::Center)
+                    } else if row_right {
+                        Some(JustifyContent::FlexEnd)
+                    } else {
+                        None
+                    },
+                    gap: Size {
+                        width: LengthPercentage::Length(0.0),
+                        height: LengthPercentage::Length(4.0),
+                    },
+                    size: Size {
+                        width: if self_shrink_to_fit || parent_flex_row {
+                            Dimension::Auto
+                        } else {
+                            Dimension::Percent(1.0)
+                        },
+                        height: Dimension::Auto,
+                    },
+                    ..Style::default()
+                };
+                let wrapper_id = taffy
+                    .new_with_children(row_style, &row_taffy_children)
+                    .map_err(|err| anyhow!("failed to insert inline row wrapper: {err:?}"))?;
+                for &cid in &slice[run_start..idx] {
+                    taffy_parent_wrapper
+                        .entry(cid)
+                        .or_default()
+                        .push(wrapper_id);
+                }
+                taffy_children.push(wrapper_id);
+            } else {
+                for &cid in &slice[run_start..idx] {
+                    let c_taffy = build_taffy_subtree(
+                        graph,
+                        cid,
+                        font_size,
+                        child_available_width,
+                        false,
+                        centers_children,
+                        self_shrink_to_fit,
+                        next_table_plan,
+                        taffy,
+                        semantic_to_taffy,
+                        taffy_parent_wrapper,
+                    )?;
+                    taffy_children.push(c_taffy);
+                }
+            }
+        } else {
+            let c_taffy = build_taffy_subtree(
+                graph,
+                child_id,
+                font_size,
+                child_available_width,
+                false,
+                centers_children,
+                self_shrink_to_fit,
+                next_table_plan,
+                taffy,
+                semantic_to_taffy,
+                taffy_parent_wrapper,
+            )?;
+            taffy_children.push(c_taffy);
+            idx += 1;
+        }
+    }
+
+    Ok(taffy_children)
+}
+
+fn estimate_float_width(
+    graph: &SemanticGraph,
+    float_id: SemanticNodeId,
+    font_size: f32,
+    available_width: f32,
+) -> f32 {
+    let Some(node) = graph.get(float_id) else {
+        return 260.0;
+    };
+    if let Some(w) = node.layout_hints.width_px
+        && w > 0
+    {
+        return (w as f32).min(available_width * 0.5);
+    }
+    if let Some(pct) = node.visual_style.width_percent {
+        return (available_width * (f32::from(pct) / 100.0)).min(available_width * 0.5);
+    }
+    if let Some(mw) = node.visual_style.max_width_px
+        && mw > 0
+    {
+        return (mw as f32).min(available_width * 0.45);
+    }
+    estimate_subtree_intrinsic_width(graph, float_id, font_size)
+        .clamp(160.0, (available_width * 0.42).max(160.0))
+}
+
+fn inline_node_edge_text(graph: &SemanticGraph, node_id: SemanticNodeId) -> String {
+    let mut out = String::new();
+    collect_inline_edge_text_inner(graph, node_id, &mut out);
+    out
+}
+
+fn collect_inline_edge_text_inner(graph: &SemanticGraph, node_id: SemanticNodeId, out: &mut String) {
+    if out.chars().count() >= 64 {
+        return;
+    }
+    let Some(node) = graph.get(node_id) else {
+        return;
+    };
+    if !node.visibility.is_human_readable() {
+        return;
+    }
+    if let Some(lbl) = &node.label
+        && !lbl.trim().is_empty()
+    {
+        out.push_str(lbl.trim());
+        return;
+    }
+    for &cid in &node.children {
+        collect_inline_edge_text_inner(graph, cid, out);
+        if out.chars().count() >= 64 {
+            break;
+        }
+    }
+}
+
+fn should_suppress_inline_gap(prev_text: &str, curr_text: &str) -> bool {
+    let prev = prev_text.trim();
+    let curr = curr_text.trim();
+    let prev_opens = prev.ends_with('(') || prev.ends_with('[') || prev.ends_with('"');
+    let curr_closes = curr.starts_with(')')
+        || curr.starts_with(']')
+        || curr.starts_with(',')
+        || curr.starts_with('.')
+        || curr.starts_with(':')
+        || curr.starts_with(';');
+    prev_opens || curr_closes
 }
 
 fn is_inline_flow_node(node: &SemanticNode) -> bool {
@@ -574,7 +1380,7 @@ fn plan_table_columns(
     let usable_w = (table_width - total_gap).max((num_cols as f32) * 32.0);
 
     let mut explicit_px: Vec<Option<f32>> = vec![None; num_cols];
-    let mut intrinsic_w: Vec<f32> = vec![48.0; num_cols];
+    let mut intrinsic_w: Vec<f32> = vec![24.0; num_cols];
 
     for row_cells in &parsed_rows {
         let mut col = 0usize;
@@ -704,13 +1510,24 @@ fn estimate_subtree_intrinsic_width(
     let pad = (node.visual_style.padding.left.max(0) + node.visual_style.padding.right.max(0)) as f32;
 
     let own = match &node.role {
-        SemanticRole::Text => {
-            let chars = node.label.as_deref().map_or(0, |s| s.chars().count()) as f32;
-            (chars * (font * 0.55)).min(420.0)
+        SemanticRole::Text => estimate_text_size(node.label.as_deref().unwrap_or(""), font, 420.0).0,
+        SemanticRole::Link { .. } if node.children.is_empty() => {
+            estimate_text_size(node.label.as_deref().unwrap_or(""), font, 420.0).0
         }
         SemanticRole::Button => estimate_button_width(graph, node, font),
-        SemanticRole::TextInput { .. } => 200.0,
-        SemanticRole::Image { .. } => 100.0,
+        SemanticRole::TextInput { input_type, .. } => {
+            if input_type == "select" {
+                let chars = node.value.as_deref().map_or(10, |v| v.chars().count()) as f32;
+                (chars * (font * 0.52) + 28.0).clamp(100.0, 200.0)
+            } else {
+                200.0
+            }
+        }
+        SemanticRole::Image { .. } => node
+            .layout_hints
+            .width_px
+            .filter(|&w| w > 0)
+            .map_or(100.0, |w| w as f32),
         _ => 0.0,
     };
 
@@ -718,18 +1535,63 @@ fn estimate_subtree_intrinsic_width(
         return own + pad;
     }
 
-    let children_w = if node.visual_style.flex_row {
-        let gap = f32::from(node.visual_style.gap_px) * (node.children.len().saturating_sub(1) as f32);
-        node.children
+    let children_w = if node.visual_style.flex_row || node.visual_style.is_inline {
+        let visible_children: Vec<SemanticNodeId> = node
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| {
+                graph
+                    .get(c)
+                    .is_some_and(|cn| cn.visibility.is_human_readable())
+            })
+            .collect();
+        let item_gap = if node.visual_style.flex_row {
+            f32::from(node.visual_style.gap_px)
+        } else {
+            4.0
+        };
+        let gap = item_gap * (visible_children.len().saturating_sub(1) as f32);
+        visible_children
             .iter()
             .map(|&c| estimate_subtree_intrinsic_width(graph, c, font))
             .sum::<f32>()
             + gap
     } else {
-        node.children
-            .iter()
-            .map(|&c| estimate_subtree_intrinsic_width(graph, c, font))
-            .fold(0.0_f32, f32::max)
+        let mut max_w = 0.0_f32;
+        let mut i = 0usize;
+        while i < node.children.len() {
+            let cid = node.children[i];
+            if graph.get(cid).is_some_and(is_inline_flow_node) {
+                let mut run_w = 0.0_f32;
+                let mut run_count = 0usize;
+                while i < node.children.len() {
+                    let rc = node.children[i];
+                    let Some(rnode) = graph.get(rc) else {
+                        break;
+                    };
+                    if !rnode.visibility.is_human_readable() {
+                        i += 1;
+                        continue;
+                    }
+                    if is_inline_flow_node(rnode) {
+                        run_w += estimate_subtree_intrinsic_width(graph, rc, font);
+                        run_count += 1;
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if run_count > 1 {
+                    run_w += 4.0 * ((run_count - 1) as f32);
+                }
+                max_w = max_w.max(run_w);
+            } else {
+                max_w = max_w.max(estimate_subtree_intrinsic_width(graph, cid, font));
+                i += 1;
+            }
+        }
+        max_w
     };
 
     own.max(children_w) + pad
@@ -737,7 +1599,7 @@ fn estimate_subtree_intrinsic_width(
 
 fn effective_font_size(node: &SemanticNode, inherited: f32) -> f32 {
     if let Some(px) = node.layout_hints.font_size_px {
-        return f32::from(px);
+        return f32::from(px).clamp(10.0, 36.0);
     }
     match node.role {
         SemanticRole::Heading { level: 1 } => 32.0,
@@ -833,7 +1695,7 @@ fn style_for_node(
         } else {
             FlexWrap::NoWrap
         },
-        align_items: if centers_children {
+        align_items: if centers_children || (!visual.flex_row && visual.text_align == TextAlign::Center) {
             Some(AlignItems::Center)
         } else if !visual.flex_row && visual.text_align == TextAlign::Right {
             Some(AlignItems::FlexEnd)
@@ -972,9 +1834,15 @@ fn style_for_node(
                 height: Dimension::Length(34.0),
             };
         }
-        SemanticRole::TextInput { .. } => {
+        SemanticRole::TextInput { input_type, .. } => {
+            let w = if input_type == "select" {
+                let chars = node.value.as_deref().map_or(10, |v| v.chars().count()) as f32;
+                (chars * (font_size * 0.52) + 28.0).clamp(100.0, 200.0)
+            } else {
+                200.0
+            };
             style.size = Size {
-                width: Dimension::Length(200.0),
+                width: Dimension::Length(w),
                 height: Dimension::Length(32.0),
             };
         }
@@ -1001,7 +1869,12 @@ fn style_for_node(
         style.max_size.width = Dimension::Length((max_w.max(0)) as f32);
     }
     if let Some(h) = hints.height_px {
-        style.size.height = Dimension::Length((h.max(0)) as f32);
+        let len = Dimension::Length((h.max(0)) as f32);
+        if visual.is_table_cell || visual.is_table_row {
+            style.min_size.height = len;
+        } else {
+            style.size.height = len;
+        }
     }
 
     style
@@ -1023,10 +1896,45 @@ fn estimate_button_width(graph: &SemanticGraph, node: &SemanticNode, font_size: 
 }
 
 fn estimate_text_size(text: &str, font_size: f32, max_width: f32) -> (f32, f32) {
-    let char_w = (font_size * 0.58).max(4.0);
     let line_h = (font_size * 1.35).max(12.0);
-    let chars = text.chars().count().max(1) as f32;
-    let raw_w = chars * char_w + 8.0;
+    let char_count = text.chars().count().max(1);
+    let width_units: f32 = text
+        .chars()
+        .map(|ch| {
+            if matches!(
+                ch,
+                'i' | 'l'
+                    | 'I'
+                    | 'j'
+                    | 't'
+                    | 'f'
+                    | 'r'
+                    | '.'
+                    | ','
+                    | ':'
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '/'
+                    | '-'
+                    | '!'
+                    | '|'
+                    | ' '
+            ) {
+                0.35
+            } else if ch == 'm' || ch == 'w' || ch == 'M' || ch == 'W' || ch.is_ascii_uppercase() {
+                0.66
+            } else if ch.is_ascii_digit() || matches!(ch, '–' | '—') {
+                0.58
+            } else {
+                0.52
+            }
+        })
+        .sum();
+    let pad = if char_count <= 2 { 1.5 } else { 4.0 };
+    let raw_w = (width_units * font_size).max(4.0) + pad;
     let usable_w = max_width.max(font_size);
     let lines = (raw_w / usable_w).ceil().max(1.0);
     let width = raw_w.min(usable_w);
@@ -1045,7 +1953,7 @@ fn resolve_subtree_boxes(
     viewport_rect: LayoutRect,
     taffy: &TaffyTree<()>,
     semantic_to_taffy: &HashMap<SemanticNodeId, NodeId>,
-    taffy_parent_wrapper: &HashMap<SemanticNodeId, NodeId>,
+    taffy_parent_wrapper: &HashMap<SemanticNodeId, Vec<NodeId>>,
     boxes: &mut HashMap<SemanticNodeId, ComputedBox>,
     traversal_order: &mut Vec<SemanticNodeId>,
 ) -> Result<()> {
@@ -1059,14 +1967,16 @@ fn resolve_subtree_boxes(
         .layout(taffy_id)
         .map_err(|err| anyhow!("failed to read taffy layout: {err:?}"))?;
 
-    let (wrap_x, wrap_y) = if let Some(&wrapper_id) = taffy_parent_wrapper.get(&semantic_id) {
-        let wl = taffy
-            .layout(wrapper_id)
-            .map_err(|err| anyhow!("failed to read wrapper taffy layout: {err:?}"))?;
-        (wl.location.x, wl.location.y)
-    } else {
-        (0.0, 0.0)
-    };
+    let (mut wrap_x, mut wrap_y) = (0.0_f32, 0.0_f32);
+    if let Some(wrapper_ids) = taffy_parent_wrapper.get(&semantic_id) {
+        for &wrapper_id in wrapper_ids {
+            let wl = taffy
+                .layout(wrapper_id)
+                .map_err(|err| anyhow!("failed to read wrapper taffy layout: {err:?}"))?;
+            wrap_x += wl.location.x;
+            wrap_y += wl.location.y;
+        }
+    }
 
     let rect = LayoutRect {
         x: parent_x + wrap_x + layout.location.x,
@@ -1551,5 +2461,382 @@ mod tests {
         assert!((r0c1.width - r1c1.width).abs() < 1.0);
         assert!((r0c2.width - r1c2.width).abs() < 1.0);
         assert!(r0c1.width > r0c0.width * 1.5);
+    }
+
+    #[test]
+    fn hn_header_table_keeps_inline_nav_single_row_without_overlapping_story() {
+        let html = r##"
+            <html>
+              <head>
+                <style>
+                  .hnname { margin-right: 5px; }
+                  .titleline { font-size: 10pt; }
+                  .comhead { font-size: 8pt; }
+                  a:link { color: #000000; }
+                  a:visited { color: #828282; }
+                </style>
+              </head>
+              <body>
+                <table width="85%" cellpadding="0" cellspacing="0">
+                  <tr>
+                    <td bgcolor="#ff6600">
+                      <table cellpadding="0" cellspacing="0" width="100%">
+                        <tr>
+                          <td style="width:18px;padding-right:4px"><img src="/y18.svg" width="18" height="18" /></td>
+                          <td style="line-height:12pt; height:10px;">
+                            <span class="pagetop">
+                              <b class="hnname"><a href="news">Hacker News</a></b>
+                              <a href="newest">new</a> | <a href="front">past</a> | <a href="newcomments">comments</a> | <a href="ask">ask</a> | <a href="show">show</a> | <a href="jobs">jobs</a> | <a href="submit">submit</a>
+                            </span>
+                          </td>
+                          <td style="text-align:right;padding-right:4px;">
+                            <span class="pagetop"><a href="login">login</a></span>
+                          </td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                  <tr style="height:10px"><td></td></tr>
+                  <tr>
+                    <td>
+                      <table cellpadding="0" cellspacing="0">
+                        <tr>
+                          <td>1.</td>
+                          <td>
+                            <span class="titleline">
+                              <a href="https://vurt.org/post">Google Antigravity CLI: 287 GB written in ~3.5h for a 25 MB background task log</a>
+                              <span class="sitebit comhead">(<a href="from?site=github.com"><span class="sitestr">github.com/google-antigravity</span></a>)</span>
+                            </span>
+                          </td>
+                        </tr>
+                      </table>
+                    </td>
+                  </tr>
+                </table>
+              </body>
+            </html>
+        "##;
+
+        let mut graph = parse_html_to_semantic(html, "https://news.ycombinator.com").expect("parse");
+        let tree = compute_layout(&mut graph, Viewport::new(984.0, 743.0)).expect("layout");
+
+        let find_box = |needle: &str| {
+            let node = graph
+                .nodes
+                .iter()
+                .find(|n| n.label.as_deref() == Some(needle))
+                .unwrap_or_else(|| panic!("missing node '{needle}'"));
+            (node, tree.get(node.id).expect("box").rect)
+        };
+
+        let (_, hn_rect) = find_box("Hacker News");
+        let (_, new_rect) = find_box("new");
+        let (_, submit_rect) = find_box("submit");
+        let (_, login_rect) = find_box("login");
+        let (story_node, story_rect) =
+            find_box("Google Antigravity CLI: 287 GB written in ~3.5h for a 25 MB background task log");
+        let (_, lparen_rect) = find_box("(");
+        let (_, domain_rect) = find_box("github.com/google-antigravity");
+        let (_, rparen_rect) = find_box(")");
+
+        // Nav bar stays on a single horizontal row
+        assert!((hn_rect.y - new_rect.y).abs() < 4.0);
+        assert!((new_rect.y - submit_rect.y).abs() < 4.0);
+        assert!((submit_rect.y - login_rect.y).abs() < 4.0);
+        assert!(login_rect.x > submit_rect.right());
+        assert!(login_rect.x > 650.0, "login should stay near right edge: {login_rect:?}");
+
+        // Story #1 is strictly below the header bar with zero overlap, and black color (#000000)
+        assert!(
+            story_rect.y >= submit_rect.bottom(),
+            "story ({story_rect:?}) overlapped nav ({submit_rect:?})"
+        );
+        assert_eq!(
+            story_node.visual_style.text_color,
+            Some(semantic_dom::CssColor::rgb(0, 0, 0))
+        );
+
+        // Domain parenthetical renders tightly on the same line without trailing blank space
+        assert!((story_rect.y - domain_rect.y).abs() < 4.0);
+        assert!(domain_rect.width < 165.0, "domain width inflated: {domain_rect:?}");
+        assert!(lparen_rect.width <= 6.5 && rparen_rect.width <= 6.5);
+        assert!((domain_rect.x - lparen_rect.right()).abs() < 1.5);
+        assert!((rparen_rect.x - domain_rect.right()).abs() < 1.5);
+    }
+
+    #[test]
+    fn float_right_infobox_places_lead_paragraph_above_the_fold() {
+        let html = r##"
+            <html>
+              <head>
+                <style>
+                  .mw-jump-link:not(:focus) {
+                    display: block;
+                    position: absolute;
+                    clip: rect(1px, 1px, 1px, 1px);
+                    width: 1px;
+                    height: 1px;
+                    overflow: hidden;
+                  }
+                  @media screen and (min-width: 1120px) {
+                    .mw-page-container-inner {
+                      display: grid;
+                      column-gap: 24px;
+                      grid-template: min-content 1fr min-content / 12.25rem minmax(0, 1fr);
+                      grid-template-areas: 'siteNotice siteNotice' 'columnStart pageContent' 'footer footer';
+                    }
+                  }
+                  .vector-column-start { margin-left: -12px; }
+                  .infobox { float: right; }
+                </style>
+              </head>
+              <body>
+                <a class="mw-jump-link" href="#bodyContent">Ir al contenido</a>
+                <div class="mw-page-container-inner">
+                  <div class="vector-sitenotice-container">
+                    <div id="siteNotice"><!-- CentralNotice --></div>
+                  </div>
+                  <div class="vector-column-start">
+                    <p>Contenido</p>
+                  </div>
+                  <div class="mw-content-container">
+                    <main id="content" class="mw-body">
+                      <h1>Rust (lenguaje de programación)</h1>
+                      <div class="mw-parser-output">
+                        <table class="infobox">
+                          <tr><td colspan="2"><img src="/clippy.png" width="320" height="247" alt="Clippy" /></td></tr>
+                          <tr><td>Desarrollador</td><td>Fundación Rust</td></tr>
+                          <tr><td>Lanzamiento</td><td>2010</td></tr>
+                        </table>
+                        <p>Rust es un lenguaje de programación compilado, de propósito general y multiparadigma diseñado para ofrecer seguridad en memoria y alto rendimiento.</p>
+                        <p>Es ampliamente utilizado en sistemas y WebAssembly.</p>
+                      </div>
+                    </main>
+                  </div>
+                  <div class="mw-footer-container">
+                    <footer><p>Wikipedia footer</p></footer>
+                  </div>
+                </div>
+              </body>
+            </html>
+        "##;
+
+        let mut graph = parse_html_to_semantic(html, "https://es.wikipedia.org").expect("parse");
+        let tree = compute_layout(&mut graph, Viewport::new(984.0, 743.0)).expect("layout");
+
+        assert!(
+            !graph
+                .nodes
+                .iter()
+                .any(|n| n.label.as_deref() == Some("Ir al contenido")
+                    && n.visibility.is_human_readable())
+        );
+
+        let toc = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("Contenido"))
+            .expect("toc");
+        let heading = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("Rust (lenguaje de programación)"))
+            .expect("heading");
+        let lead = graph
+            .nodes
+            .iter()
+            .find(|n| {
+                n.label
+                    .as_deref()
+                    .is_some_and(|s| s.contains("lenguaje de programación compilado"))
+            })
+            .expect("lead");
+        let infobox = graph
+            .nodes
+            .iter()
+            .find(|n| n.visual_style.float_right)
+            .expect("infobox");
+
+        let toc_rect = tree.get(toc.id).unwrap().rect;
+        let heading_rect = tree.get(heading.id).unwrap().rect;
+        let lead_rect = tree.get(lead.id).unwrap().rect;
+        let infobox_rect = tree.get(infobox.id).unwrap().rect;
+
+        // Main content sits to the right of sidebar column, not stacked below
+        assert!(heading_rect.x > toc_rect.right());
+        assert!(heading_rect.y < 120.0);
+
+        // Lead paragraph sits above the fold beside the float: right infobox without overlapping it
+        assert!(lead_rect.y < 250.0, "lead paragraph should be above the fold: {lead_rect:?}");
+        assert!(
+            lead_rect.right() <= infobox_rect.x + 1.0,
+            "lead paragraph ({lead_rect:?}) overlapped infobox ({infobox_rect:?})"
+        );
+        assert!(infobox_rect.width >= 320.0, "infobox should preserve 320px image width: {infobox_rect:?}");
+        assert!(lead_rect.y < infobox_rect.bottom());
+    }
+
+    #[test]
+    fn rust_lang_nav_stays_single_row_and_hero_spacing_is_compact() {
+        let html = r#"
+            <html>
+              <head>
+                <style>
+                  html { font-size: 75%; }
+                  .flex { display: flex; }
+                  .flex-row { flex-direction: row; }
+                  .w-100 { width: 100%; }
+                  @media screen and (min-width: 30em) and (max-width: 60em) {
+                    .nav li { padding: 0 4rem; }
+                  }
+                  @media screen and (min-width: 60em) {
+                    .w-auto-l { width: auto; }
+                    .w-75-l { width: 75%; }
+                    .w-25-l { width: 25%; }
+                    .ph3-ns { padding-left: 1rem; padding-right: 1rem; }
+                  }
+                  .cta-btn { display: flex; justify-content: center; align-items: center; background: #ffc832; padding: 16px; font-size: 2rem; width: 100%; }
+                  header h2 { font-size: 4.2rem; }
+                </style>
+              </head>
+              <body>
+                <nav class="flex flex-row">
+                  <a href="/"><img src="/logo.svg" width="60" height="40" alt="Rust" /></a>
+                  <ul class="nav flex flex-row">
+                    <li class="w-100 w-auto-l ph3-ns"><a href="/install">Install</a></li>
+                    <li class="w-100 w-auto-l ph3-ns"><a href="/learn">Learn</a></li>
+                    <li class="w-100 w-auto-l ph3-ns"><a href="/playground">Playground</a></li>
+                    <li class="w-100 w-auto-l ph3-ns"><a href="/tools">Tools</a></li>
+                    <li class="w-100 w-auto-l ph3-ns"><a href="/governance">Governance</a></li>
+                    <li class="w-100 w-auto-l ph3-ns"><a href="/funding">Funding</a></li>
+                    <li class="w-100 w-auto-l ph3-ns"><a href="/community">Community</a></li>
+                    <li class="w-100 w-auto-l ph3-ns"><a href="/blog">Blog</a></li>
+                  </ul>
+                  <select><option selected>English (en-US)</option></select>
+                </nav>
+                <header>
+                  <div class="flex flex-row">
+                    <div class="w-100 w-75-l">
+                      <h1>Rust</h1>
+                      <h2>A language empowering everyone to build reliable and efficient software.</h2>
+                    </div>
+                    <div class="w-100 w-25-l">
+                      <a class="cta-btn" href="/learn/get-started">Get Started</a>
+                    </div>
+                  </div>
+                </header>
+              </body>
+            </html>
+        "#;
+
+        let mut graph = parse_html_to_semantic(html, "https://www.rust-lang.org").expect("parse");
+        let tree = compute_layout(&mut graph, Viewport::new(984.0, 743.0)).expect("layout");
+
+        let install = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("Install"))
+            .unwrap();
+        let playground = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("Playground"))
+            .unwrap();
+        let blog = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("Blog"))
+            .unwrap();
+        let select_node = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(n.role, SemanticRole::TextInput { .. }))
+            .unwrap();
+        let install_rect = tree.get(install.id).unwrap().rect;
+        let playground_rect = tree.get(playground.id).unwrap().rect;
+        let blog_rect = tree.get(blog.id).unwrap().rect;
+        let select_rect = tree.get(select_node.id).unwrap().rect;
+
+        assert!((install_rect.y - playground_rect.y).abs() < 2.0);
+        assert!((install_rect.y - blog_rect.y).abs() < 4.0);
+        assert!((blog_rect.y - select_rect.y).abs() < 12.0);
+        assert!(blog_rect.x > install_rect.right());
+        assert!(select_rect.x > blog_rect.right());
+
+        let cta = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("Get Started"))
+            .unwrap();
+        let cta_rect = tree.get(cta.id).unwrap().rect;
+        assert!(cta_rect.height < 40.0, "Get Started should stay 1 line: {cta_rect:?}");
+
+        let tagline = graph
+            .nodes
+            .iter()
+            .find(|n| {
+                n.label
+                    .as_deref()
+                    .is_some_and(|s| s.starts_with("A language empowering"))
+            })
+            .unwrap();
+        let tagline_rect = tree.get(tagline.id).unwrap().rect;
+        // Clamped to 36px font -> line height ~48.6px, 2-3 lines <= 160px total (not 270px+)
+        assert!(
+            tagline_rect.height <= 165.0,
+            "hero tagline height should be compact: {tagline_rect:?}"
+        );
+    }
+
+    #[test]
+    fn wide_float_fallback_does_not_duplicate_inline_wrappers() {
+        let html = r#"
+            <html>
+              <body>
+                <div style="width: 450px;">
+                  <div style="float: right; width: 320px; padding: 10px;">
+                    <span>First</span> <a href="/a">Second</a>
+                  </div>
+                  <p>Following paragraph</p>
+                </div>
+              </body>
+            </html>
+        "#;
+
+        let mut graph = parse_html_to_semantic(html, "https://example.com").expect("parse");
+        let tree = compute_layout(&mut graph, Viewport::new(800.0, 600.0)).expect("layout");
+
+        let float_box_node = graph
+            .nodes
+            .iter()
+            .find(|n| n.visual_style.float_right)
+            .expect("float box");
+        let first = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("First"))
+            .expect("First");
+        let second = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("Second"))
+            .expect("Second");
+        let para = graph
+            .nodes
+            .iter()
+            .find(|n| n.label.as_deref() == Some("Following paragraph"))
+            .expect("para");
+
+        let float_rect = tree.get(float_box_node.id).unwrap().rect;
+        let first_rect = tree.get(first.id).unwrap().rect;
+        let second_rect = tree.get(second.id).unwrap().rect;
+        let para_rect = tree.get(para.id).unwrap().rect;
+
+        // Float box falls back below 200px threshold (450 - 320 - 16 = 114 < 200) -> stacks above paragraph
+        assert!(para_rect.y >= float_rect.bottom() - 1.0);
+        // Inline descendants inside the float stay inside float_rect without duplicated wrapper offsets
+        assert!((first_rect.y - second_rect.y).abs() < 2.0);
+        assert!(first_rect.x >= float_rect.x && first_rect.x <= float_rect.x + 20.0);
+        assert!(second_rect.right() <= float_rect.right() + 1.0);
     }
 }
