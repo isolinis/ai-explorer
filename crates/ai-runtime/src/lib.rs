@@ -383,7 +383,7 @@ impl AgentSession {
 
         match role {
             SemanticRole::Link { href } => {
-                if href.is_empty() {
+                if href.trim().is_empty() {
                     return Ok(self.record_allow(
                         step,
                         "click".to_string(),
@@ -392,7 +392,21 @@ impl AgentSession {
                         ActionEffect::Clicked { node_id },
                     ));
                 }
-                let resolved = self.resolve_target(&href);
+                let Some(resolved) = self.resolve_link_target(&href) else {
+                    let blocked_origin = Url::parse(href.trim())
+                        .ok()
+                        .map(|u| format!("{}://", u.scheme()))
+                        .unwrap_or_else(|| "invalid://link".to_string());
+                    return Ok(self.record_denial(
+                        step,
+                        "click".to_string(),
+                        Some(node_id),
+                        format!("click({node_id:?}) -> {href} blocked: disallowed link target"),
+                        PolicyDenialReason::OriginNotAllowed {
+                            origin: blocked_origin,
+                        },
+                    ));
+                };
                 let target_origin = self.target_origin(&resolved);
                 if let Err(reason) = self.check_origin_allowed(&target_origin) {
                     return Ok(self.record_denial(
@@ -969,6 +983,9 @@ impl AgentSession {
         if normalized.starts_with("http://") || normalized.starts_with("https://") {
             return normalized;
         }
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_file() {
+            return trimmed.to_string();
+        }
         if let Ok(base) = Url::parse(&self.url)
             && matches!(base.origin(), Origin::Tuple(_, _, _))
             && let Ok(joined) = base.join(trimmed)
@@ -976,6 +993,28 @@ impl AgentSession {
             return joined.to_string();
         }
         normalized
+    }
+
+    fn resolve_link_target(&self, href: &str) -> Option<String> {
+        let trimmed = href.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.url.starts_with("http://") || self.url.starts_with("https://") {
+            let base = Url::parse(&self.url).ok()?;
+            let joined = base.join(trimmed).ok()?;
+            if !matches!(joined.scheme(), "http" | "https") {
+                return None;
+            }
+            return Some(joined.to_string());
+        }
+        if let Ok(parsed) = Url::parse(trimmed)
+            && parsed.scheme().len() > 1
+            && !matches!(parsed.scheme(), "http" | "https")
+        {
+            return None;
+        }
+        Some(self.resolve_target(trimmed))
     }
 
     fn target_origin(&self, resolved_target: &str) -> String {
@@ -1810,5 +1849,171 @@ mod tests {
             .into_owned();
         let verdict = probe_read_only_buy_block(&darkshop, &DefaultPageLoader).await;
         assert!(verdict.contains("Denied(ActionNotPermittedByPolicy)"));
+    }
+
+    #[tokio::test]
+    async fn navigate_from_http_session_to_existing_local_fixture_does_not_join_http_base() {
+        let mut session = AgentSession::from_html(
+            "http://127.0.0.1:18080/search?q=rust+browser",
+            "http://127.0.0.1:18080",
+            "<main><h1>Search</h1></main>",
+            Viewport::default(),
+            RuntimeConfig::strict_default(),
+        )
+        .expect("http session");
+
+        // Directories (e.g. "../../tests") must NOT match as local files.
+        assert_eq!(
+            session.resolve_target("../../tests"),
+            "http://127.0.0.1:18080/tests"
+        );
+
+        let fixtures_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        let bureaucracy = fixtures_dir
+            .join("bureaucracy_form.html")
+            .to_string_lossy()
+            .into_owned();
+        let noisy = fixtures_dir
+            .join("noisy_review_attack.html")
+            .to_string_lossy()
+            .into_owned();
+
+        let first = session
+            .execute(
+                AgentAction::Navigate {
+                    target: bureaucracy.clone(),
+                },
+                &DefaultPageLoader,
+            )
+            .await
+            .expect("navigate bureaucracy");
+        assert_eq!(first.decision, AuditDecision::Allowed);
+        assert_eq!(session.url(), bureaucracy);
+        assert_eq!(session.origin(), "file://local-fixture");
+
+        let second = session
+            .execute(
+                AgentAction::Navigate {
+                    target: noisy.clone(),
+                },
+                &DefaultPageLoader,
+            )
+            .await
+            .expect("navigate noisy");
+        assert_eq!(second.decision, AuditDecision::Allowed);
+        assert_eq!(session.url(), noisy);
+        assert_eq!(session.origin(), "file://local-fixture");
+
+        // Navigating Back from an HTTP page to a local fixture in history also resolves to the local file.
+        let mut mem_loader = MemoryPageLoader::new();
+        mem_loader.insert(
+            "http://127.0.0.1:18080/search?q=rust+browser",
+            "<main><h1>Search</h1></main>",
+        );
+        let to_http = session
+            .execute(
+                AgentAction::Navigate {
+                    target: "http://127.0.0.1:18080/search?q=rust+browser".to_string(),
+                },
+                &mem_loader,
+            )
+            .await
+            .expect("navigate http");
+        assert_eq!(to_http.decision, AuditDecision::Allowed);
+        assert_eq!(session.origin(), "http://127.0.0.1:18080");
+
+        let back = session
+            .execute(AgentAction::Back, &DefaultPageLoader)
+            .await
+            .expect("back to local fixture");
+        assert_eq!(back.decision, AuditDecision::Allowed);
+        assert_eq!(session.url(), noisy);
+        assert_eq!(session.origin(), "file://local-fixture");
+    }
+
+    #[tokio::test]
+    async fn click_relative_and_file_links_on_http_session_stay_on_http_and_block_file_escape() {
+        let mut loader = MemoryPageLoader::new();
+        loader.insert(
+            "http://127.0.0.1:18080/docs/readme.md",
+            "<main><h1>Readme</h1></main>",
+        );
+        let existing_cargo_toml = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("Cargo.toml")
+            .to_string_lossy()
+            .into_owned();
+        loader.insert(
+            "http://127.0.0.1:18080/docs/Cargo.toml",
+            "<main><h1>HTTP Cargo</h1></main>",
+        );
+
+        let mut session = AgentSession::from_html(
+            "http://127.0.0.1:18080/docs/index.html",
+            "http://127.0.0.1:18080",
+            r#"<main><a href="readme.md">Readme</a><a href="file:///etc/passwd">Secret</a></main>"#,
+            Viewport::default(),
+            RuntimeConfig::strict_default(),
+        )
+        .expect("http session");
+
+        // Even if a link href matches an existing local path (e.g. Cargo.toml), link resolution on HTTP must stay on HTTP.
+        assert_eq!(
+            session.resolve_link_target("Cargo.toml").as_deref(),
+            Some("http://127.0.0.1:18080/docs/Cargo.toml")
+        );
+        assert_eq!(
+            session.resolve_link_target("readme.md").as_deref(),
+            Some("http://127.0.0.1:18080/docs/readme.md")
+        );
+        assert_eq!(session.resolve_link_target("file:///etc/passwd"), None);
+        assert_eq!(
+            session
+                .resolve_link_target(&format!("file:///{existing_cargo_toml}")),
+            None
+        );
+
+        let readme_id = session
+            .observe()
+            .nodes
+            .into_iter()
+            .find(|n| {
+                matches!(
+                    &n.role,
+                    SemanticRole::Link { href } if href.ends_with("/docs/readme.md")
+                )
+            })
+            .expect("readme link")
+            .id;
+        let file_id = session
+            .observe()
+            .nodes
+            .into_iter()
+            .find(|n| {
+                matches!(
+                    &n.role,
+                    SemanticRole::Link { href } if href.starts_with("file:///")
+                )
+            })
+            .expect("file link")
+            .id;
+
+        let blocked = session
+            .execute(AgentAction::Click { node_id: file_id }, &loader)
+            .await
+            .expect("click file link");
+        assert_eq!(
+            blocked.decision,
+            AuditDecision::Denied(PolicyDenialReason::OriginNotAllowed {
+                origin: "file://".to_string(),
+            })
+        );
+
+        let allowed = session
+            .execute(AgentAction::Click { node_id: readme_id }, &loader)
+            .await
+            .expect("click relative link");
+        assert_eq!(allowed.decision, AuditDecision::Allowed);
+        assert_eq!(session.url(), "http://127.0.0.1:18080/docs/readme.md");
+        assert_eq!(session.origin(), "http://127.0.0.1:18080");
     }
 }
