@@ -1475,6 +1475,23 @@ mod tests {
                   <option value="en">English</option>
                   <option value="es" selected>Español (España)</option>
                 </select>
+              </body>
+            </html>
+        "#;
+
+        let graph = parse_html_to_semantic(html, "https://example.com").expect("parse");
+        let select_node = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(&n.role, SemanticRole::TextInput { input_type, .. } if input_type == "select"))
+            .expect("select node");
+
+        let val = select_node.value.as_deref().expect("select display value");
+        assert_eq!(val, "Español (España) v");
+        assert!(!val.contains('▾'));
+    }
+
+    #[test]
     fn walks_noscript_fallback_and_respects_display_block_override() {
         let html = r#"
             <html>

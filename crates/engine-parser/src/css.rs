@@ -186,9 +186,6 @@ impl Stylesheet {
         }
         matched.sort_by_key(|(spec, order, _)| (*spec, *order));
 
-        let html_hidden = visibility.contains(VisibilityFlags::CLIPPED_OR_HIDDEN);
-        let mut css_display_none = false;
-
         let mut layout_hints = LayoutHints::default();
         let mut visual_style = VisualStyle::default();
         let mut explicit_text_color: Option<CssColor> = None;
@@ -220,7 +217,6 @@ impl Stylesheet {
                     base_font,
                     root_font,
                     &mut visibility,
-                    &mut css_display_none,
                     &mut layout_hints,
                     &mut visual_style,
                     &mut explicit_text_color,
@@ -245,7 +241,6 @@ impl Stylesheet {
                     base_font,
                     root_font,
                     &mut visibility,
-                    &mut css_display_none,
                     &mut layout_hints,
                     &mut visual_style,
                     &mut explicit_text_color,
@@ -702,7 +697,6 @@ fn apply_declaration(
     base_font: f32,
     root_font: f32,
     visibility: &mut VisibilityFlags,
-    css_display_none: &mut bool,
     hints: &mut LayoutHints,
     visual: &mut VisualStyle,
     explicit_text_color: &mut Option<CssColor>,
@@ -1541,6 +1535,17 @@ mod tests {
         let computed = sheet.compute_style(
             &[],
             &link,
+            None,
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            &InheritedStyle::default(),
+        );
+        assert_eq!(
+            computed.visual_style.text_color,
+            Some(CssColor::rgb(0, 0, 0))
+        );
+    }
+
+    #[test]
     fn display_block_overrides_earlier_display_none() {
         let sheet = Stylesheet::parse(&["div { display: none; }".to_string()]);
         let div_el = ElementMatchInfo {
@@ -1556,10 +1561,59 @@ mod tests {
             VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
             &InheritedStyle::default(),
         );
-        assert_eq!(
-            computed.visual_style.text_color,
-            Some(CssColor::rgb(0, 0, 0))
+        assert!(hidden_only.visibility.contains(VisibilityFlags::CLIPPED_OR_HIDDEN));
+        assert!(!hidden_only.visibility.is_human_readable());
+
+        let overridden = sheet.compute_style(
+            &[],
+            &div_el,
+            Some("display: block"),
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+            &InheritedStyle::default(),
         );
+        assert!(!overridden.visibility.contains(VisibilityFlags::CLIPPED_OR_HIDDEN));
+        assert!(overridden.visibility.is_human_readable());
+
+        for display_val in [
+            "inline",
+            "inline-block",
+            "flex",
+            "inline-flex",
+            "inline-grid",
+            "list-item",
+            "table",
+            "table-row",
+            "table-cell",
+            "grid",
+        ] {
+            let decl = format!("display: {display_val}");
+            let res = sheet.compute_style(
+                &[],
+                &div_el,
+                Some(&decl),
+                VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT,
+                &InheritedStyle::default(),
+            );
+            assert!(
+                res.visibility.is_human_readable(),
+                "expected `{decl}` to clear display:none"
+            );
+        }
+
+        // HTML `hidden` / `aria-hidden` must remain hidden even if CSS sets `display: block`
+        let html_hidden_preserved = sheet.compute_style(
+            &[],
+            &div_el,
+            Some("display: block"),
+            VisibilityFlags::VISIBLE | VisibilityFlags::IN_VIEWPORT | VisibilityFlags::CLIPPED_OR_HIDDEN,
+            &InheritedStyle::default(),
+        );
+        assert!(
+            html_hidden_preserved
+                .visibility
+                .contains(VisibilityFlags::CLIPPED_OR_HIDDEN)
+        );
+        assert!(!html_hidden_preserved.visibility.is_human_readable());
     }
 
     #[test]
