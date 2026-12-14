@@ -679,7 +679,7 @@ fn walk_dom(
                         let value = if tag == "input" {
                             input_value.clone()
                         } else if tag == "select" {
-                            extract_select_display_value(child).map(|opt| format!("{opt} ▾"))
+                            extract_select_display_value(child).map(|opt| format!("{opt} v"))
                         } else {
                             None
                         };
@@ -1467,6 +1467,14 @@ mod tests {
     }
 
     #[test]
+    fn select_renders_ascii_dropdown_indicator_without_unsupported_glyph() {
+        let html = r#"
+            <html>
+              <body>
+                <select name="hl">
+                  <option value="en">English</option>
+                  <option value="es" selected>Español (España)</option>
+                </select>
     fn walks_noscript_fallback_and_respects_display_block_override() {
         let html = r#"
             <html>

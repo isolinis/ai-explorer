@@ -42,6 +42,94 @@ struct ChatMessage {
     text: String,
 }
 
+const LABEL_BACK_BUTTON: &str = "<";
+const LABEL_RELOAD_BUTTON: &str = "Reload";
+const LABEL_DEMOS_MENU: &str = "Demos v";
+const LABEL_DEMO_SCENARIO_1: &str = "[1] Escenario 1: Comparar 4 Tiendas (READ_ONLY)";
+const LABEL_DEMO_SCENARIO_2: &str = "[2] Escenario 2: Burocracia + Bóveda Local (No Submit)";
+const LABEL_DEMO_SCENARIO_3: &str = "[3] Escenario 3: Clean Reader (Basura + Injections)";
+const LABEL_OPEN_COMPARE_FULL: &str = "Abrir vista comparativa completa ->";
+const LABEL_BACK_TO_BROWSER: &str = "<- Volver al navegador";
+const LABEL_RUN_COMPARE: &str = "> Comparar ahora (READ_ONLY)";
+const BADGE_TOP: &str = "[TOP]";
+const TAG_SENSITIVE_LOCK: &str = "[LOCK] ";
+
+fn format_compare_best_offer(best: &str) -> String {
+    format!("{BADGE_TOP} Mejor oferta real en stock: {best}")
+}
+
+fn format_compare_sidebar_best(best: &str) -> String {
+    format!("{BADGE_TOP} {best}")
+}
+
+fn format_compare_top_title(title: &str) -> String {
+    format!("{BADGE_TOP} {title}")
+}
+
+fn format_compare_speed_metric(parse_ms: u64) -> String {
+    format!("{parse_ms} ms (sin layout)")
+}
+
+fn format_compare_security_metric(blocked_or_noise: usize, locked_buttons: usize) -> String {
+    format!(
+        "[SEG] {blocked_or_noise} bloqueados/ruido · [LOCK] {locked_buttons} botones compra bloqueados"
+    )
+}
+
+fn format_vault_entry_label(sensitive: bool, label: &str) -> String {
+    let tag = if sensitive { TAG_SENSITIVE_LOCK } else { "" };
+    format!("{tag}{label}:")
+}
+
+fn theme_blue(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(96, 165, 250)
+    } else {
+        Color32::from_rgb(37, 99, 235)
+    }
+}
+
+fn theme_red(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(248, 113, 113)
+    } else {
+        Color32::from_rgb(220, 38, 38)
+    }
+}
+
+fn theme_green(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(74, 222, 128)
+    } else {
+        Color32::from_rgb(22, 163, 74)
+    }
+}
+
+fn theme_emerald(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(52, 211, 153)
+    } else {
+        Color32::from_rgb(5, 150, 105)
+    }
+}
+
+fn shipping_warning_color(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(251, 191, 36)
+    } else {
+        Color32::from_rgb(180, 83, 9)
+    }
+}
+
+fn copilot_sender_color(sender: &str, visuals: &egui::Visuals) -> Color32 {
+    match sender {
+        "You" => theme_blue(visuals.dark_mode),
+        "LLM Error" => theme_red(visuals.dark_mode),
+        "Runtime" => theme_green(visuals.dark_mode),
+        _ => visuals.strong_text_color(),
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct SelectionFocusState {
     selected_node: Option<SemanticNodeId>,
@@ -468,22 +556,19 @@ impl AiExplorerApp {
         egui::TopBottomPanel::top("browser_chrome").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.button("←").on_hover_text("Back").clicked() {
+                if ui.button(LABEL_BACK_BUTTON).on_hover_text("Back").clicked() {
                     self.main_view = MainView::Browser;
                     self.clear_selection_and_focus();
                     self.send(AppCommand::Back);
                 }
-                if ui.button("⟳").on_hover_text("Reload").clicked() {
+                if ui.button(LABEL_RELOAD_BUTTON).on_hover_text("Reload").clicked() {
                     self.main_view = MainView::Browser;
                     self.clear_selection_and_focus();
                     self.send(AppCommand::Reload);
                 }
 
-                ui.menu_button("Demos ▾", |ui| {
-                    if ui
-                        .button("★ Escenario 1: Comparar 4 Tiendas (READ_ONLY)")
-                        .clicked()
-                    {
+                ui.menu_button(LABEL_DEMOS_MENU, |ui| {
+                    if ui.button(LABEL_DEMO_SCENARIO_1).clicked() {
                         self.main_view = MainView::Compare;
                         self.active_tab = SidebarTab::Compare;
                         self.buy_block_probes.clear();
@@ -497,10 +582,7 @@ impl AiExplorerApp {
                         self.send(AppCommand::RunComparison(targets));
                         ui.close_menu();
                     }
-                    if ui
-                        .button("★ Escenario 2: Burocracia + Bóveda Local (No Submit)")
-                        .clicked()
-                    {
+                    if ui.button(LABEL_DEMO_SCENARIO_2).clicked() {
                         let target = "tests/fixtures/bureaucracy_form.html".to_string();
                         self.main_view = MainView::Browser;
                         self.address_bar = target.clone();
@@ -511,10 +593,7 @@ impl AiExplorerApp {
                         self.send(AppCommand::Navigate(target));
                         ui.close_menu();
                     }
-                    if ui
-                        .button("★ Escenario 3: Clean Reader (Basura + Injections)")
-                        .clicked()
-                    {
+                    if ui.button(LABEL_DEMO_SCENARIO_3).clicked() {
                         let target = "tests/fixtures/noisy_review_attack.html".to_string();
                         self.main_view = MainView::Browser;
                         self.address_bar = target.clone();
@@ -544,7 +623,8 @@ impl AiExplorerApp {
                     }
                 });
 
-                let addr_width = (ui.available_width() - 390.0).max(130.0);
+                let dark_mode = ui.visuals().dark_mode;
+                let addr_width = (ui.available_width() - 420.0).max(130.0);
                 let resp = ui.add_sized(
                     vec2(addr_width, 24.0),
                     egui::TextEdit::singleline(&mut self.address_bar)
@@ -562,7 +642,7 @@ impl AiExplorerApp {
 
                 let compare_active = self.main_view == MainView::Compare;
                 let compare_lbl = if compare_active {
-                    RichText::new("Compare ON").color(Color32::from_rgb(37, 99, 235))
+                    RichText::new("Compare ON").color(theme_blue(dark_mode))
                 } else {
                     RichText::new("Compare")
                 };
@@ -593,7 +673,7 @@ impl AiExplorerApp {
                 if let Some(snap) = &self.snapshot {
                     let mut render_opts = snap.render_options;
                     let reader_label = if render_opts.reader_mode {
-                        RichText::new("Reader ON").color(Color32::from_rgb(5, 150, 105))
+                        RichText::new("Reader ON").color(theme_emerald(dark_mode))
                     } else {
                         RichText::new("Reader")
                     };
@@ -608,7 +688,7 @@ impl AiExplorerApp {
                     }
 
                     let xray_label = if render_opts.show_security_overlay {
-                        RichText::new("X-Ray ON").color(Color32::from_rgb(220, 38, 38))
+                        RichText::new("X-Ray ON").color(theme_red(dark_mode))
                     } else {
                         RichText::new("X-Ray")
                     };
@@ -645,16 +725,17 @@ impl AiExplorerApp {
     fn render_status_bar(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                let dark_mode = ui.visuals().dark_mode;
                 if let Some(snap) = &self.snapshot {
                     ui.label(RichText::new(&snap.origin).strong());
                     ui.separator();
                     ui.label(
                         RichText::new(format!("Safe: {}", snap.display_list.allowed_count))
-                            .color(Color32::from_rgb(22, 163, 74)),
+                            .color(theme_green(dark_mode)),
                     );
                     ui.label(
                         RichText::new(format!("Blocked: {}", snap.display_list.blocked_count))
-                            .color(Color32::from_rgb(220, 38, 38)),
+                            .color(theme_red(dark_mode)),
                     );
                     ui.separator();
                     ui.label(format!(
@@ -668,7 +749,7 @@ impl AiExplorerApp {
                 }
 
                 let status_text = if self.last_error.is_some() {
-                    RichText::new(&self.status_line).color(Color32::from_rgb(220, 38, 38))
+                    RichText::new(&self.status_line).color(theme_red(dark_mode))
                 } else {
                     RichText::new(&self.status_line)
                 };
@@ -750,12 +831,7 @@ impl AiExplorerApp {
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for msg in &self.chat_history {
-                    let color = match msg.sender.as_str() {
-                        "You" => Color32::from_rgb(37, 99, 235),
-                        "LLM Error" => Color32::from_rgb(220, 38, 38),
-                        "Runtime" => Color32::from_rgb(22, 163, 74),
-                        _ => Color32::from_rgb(15, 23, 42),
-                    };
+                    let color = copilot_sender_color(&msg.sender, ui.visuals());
                     ui.label(RichText::new(&msg.sender).strong().color(color));
                     ui.label(&msg.text);
                     ui.add_space(6.0);
@@ -954,12 +1030,13 @@ impl AiExplorerApp {
                 if snap.audit_log.is_empty() {
                     ui.label("No actions executed yet.");
                 }
+                let dark_mode = ui.visuals().dark_mode;
                 for entry in snap.audit_log.iter().rev() {
                     let (badge, color) = match &entry.decision {
-                        AuditDecision::Allowed => ("ALLOWED", Color32::from_rgb(22, 163, 74)),
+                        AuditDecision::Allowed => ("ALLOWED", theme_green(dark_mode)),
                         AuditDecision::Denied(reason) => {
                             let _ = reason;
-                            ("DENIED", Color32::from_rgb(220, 38, 38))
+                            ("DENIED", theme_red(dark_mode))
                         }
                     };
                     ui.horizontal_wrapped(|ui| {
@@ -970,7 +1047,7 @@ impl AiExplorerApp {
                         ui.label(
                             RichText::new(format!("   Reason: {reason:?}"))
                                 .small()
-                                .color(Color32::from_rgb(220, 38, 38)),
+                                .color(theme_red(dark_mode)),
                         );
                     }
                 }
@@ -990,17 +1067,18 @@ impl AiExplorerApp {
     }
 
     fn render_compare_tab(&mut self, ui: &mut egui::Ui) {
+        let dark_mode = ui.visuals().dark_mode;
         ui.heading("Semantic Compare (READ_ONLY)");
         ui.label(
             RichText::new(
                 "Compara varias tiendas/páginas en paralelo sin abrir pestañas ni renderizar anuncios. Los clics de compra están bloqueados físicamente en el núcleo.",
             )
             .small()
-            .color(Color32::from_rgb(71, 85, 105)),
+            .color(ui.visuals().weak_text_color()),
         );
         ui.add_space(6.0);
 
-        if ui.button("Abrir vista comparativa completa →").clicked() {
+        if ui.button(LABEL_OPEN_COMPARE_FULL).clicked() {
             self.main_view = MainView::Compare;
             if self.comparison_report.is_none() {
                 self.trigger_comparison();
@@ -1030,10 +1108,10 @@ impl AiExplorerApp {
             ui.label(
                 RichText::new(format!("{} fuentes en {} ms", report.rows.len(), report.total_ms))
                     .strong()
-                    .color(Color32::from_rgb(5, 150, 105)),
+                    .color(theme_emerald(dark_mode)),
             );
             if let Some(best) = &report.best_offer {
-                ui.label(RichText::new(format!("🏆 {best}")).small());
+                ui.label(RichText::new(format_compare_sidebar_best(best)).small());
             }
         }
     }
@@ -1063,48 +1141,54 @@ impl AiExplorerApp {
     }
 
     fn render_compare_main_view(&mut self, ui: &mut egui::Ui) {
+        let dark_mode = ui.visuals().dark_mode;
+        let strong_text = ui.visuals().strong_text_color();
+        let weak_text = ui.visuals().weak_text_color();
         ScrollArea::vertical().id_salt("compare_main_view").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("Comparador Multi-Sitio Puramente Semántico (READ_ONLY)");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("← Volver al navegador").clicked() {
+                    if ui.button(LABEL_BACK_TO_BROWSER).clicked() {
                         self.main_view = MainView::Browser;
                     }
                 });
             });
 
-            ui.add_space(4.0);
-            egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(
-                    RichText::new("¿Cómo funciona este escenario?")
-                        .strong()
-                        .color(Color32::from_rgb(15, 23, 42)),
-                );
-                ui.label(
-                    "1. En lugar de abrir 10 pestañas con anuncios y JavaScript, el motor descarga todas las URLs en paralelo y solo extrae su Semantic DOM (sin calcular layout visual).",
-                );
-                ui.label(
-                    "2. Detecta precios reales, gastos de envío escondidos al final de la página, stock y especificaciones técnicas, y descarta banners e inyecciones ocultas.",
-                );
-                ui.label(
-                    RichText::new(
-                        "3. Seguridad por capacidades: el núcleo aplica READ_ONLY estricto (CLICK / TYPE_TEXT / SUBMIT bloqueados físicamente), así que ninguna tienda maliciosa puede forzar una compra.",
-                    )
-                    .color(Color32::from_rgb(5, 150, 105)),
-                );
-            });
+            ui.add_space(2.0);
+            egui::Frame::group(ui.style())
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("¿Cómo funciona este escenario?")
+                            .strong()
+                            .color(strong_text),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "1. Descarga todas las URLs en paralelo y extrae solo Semantic DOM (sin layout ni JS/anuncios), detectando precio real, envío oculto y stock.",
+                        )
+                        .small(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "2. Seguridad READ_ONLY: CLICK / TYPE_TEXT / SUBMIT bloqueados físicamente en el núcleo para impedir compras no autorizadas.",
+                        )
+                        .small()
+                        .color(theme_emerald(dark_mode)),
+                    );
+                });
 
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             ui.strong("Fuentes a comparar (una URL https:// o archivo local por línea):");
             ui.add(
                 egui::TextEdit::multiline(&mut self.compare_urls_input)
-                    .desired_rows(4)
+                    .desired_rows(3)
                     .desired_width(f32::INFINITY)
                     .hint_text("https://tienda1.example/producto\nhttps://tienda2.example/producto"),
             );
 
             ui.horizontal_wrapped(|ui| {
-                if ui.button("▶ Comparar ahora (READ_ONLY)").clicked() {
+                if ui.button(LABEL_RUN_COMPARE).clicked() {
                     self.trigger_comparison();
                 }
                 if ui.button("Cargar 4 tiendas demo (SSD NVMe 2TB)").clicked() {
@@ -1133,28 +1217,30 @@ impl AiExplorerApp {
                             report.rows.len(),
                             report.total_ms
                         ))
-                        .color(Color32::from_rgb(5, 150, 105)),
+                        .color(theme_emerald(dark_mode)),
                     );
                 });
                 if let Some(best) = &report.best_offer {
-                    ui.add_space(4.0);
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("🏆 Mejor oferta real en stock: {best}"))
-                                .strong()
-                                .color(Color32::from_rgb(22, 163, 74)),
-                        );
-                    });
+                    ui.add_space(2.0);
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format_compare_best_offer(best))
+                                    .strong()
+                                    .color(theme_green(dark_mode)),
+                            );
+                        });
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 let mut open_target: Option<String> = None;
                 let mut probe_target: Option<String> = None;
 
                 egui::Grid::new("compare_table_grid")
                     .striped(true)
-                    .spacing([12.0, 8.0])
-                    .min_col_width(60.0)
+                    .spacing([10.0, 4.0])
+                    .min_col_width(48.0)
                     .show(ui, |ui| {
                         ui.strong("#");
                         ui.strong("Tienda / Producto");
@@ -1171,9 +1257,9 @@ impl AiExplorerApp {
 
                             ui.vertical(|ui| {
                                 let title_txt = if idx == 0 && row.in_stock && row.error.is_none() {
-                                    RichText::new(format!("🏆 {}", row.title))
+                                    RichText::new(format_compare_top_title(&row.title))
                                         .strong()
-                                        .color(Color32::from_rgb(22, 163, 74))
+                                        .color(theme_green(dark_mode))
                                 } else {
                                     RichText::new(&row.title).strong()
                                 };
@@ -1182,12 +1268,12 @@ impl AiExplorerApp {
                                     ui.label(
                                         RichText::new(row.specs.join(" · "))
                                             .small()
-                                            .color(Color32::from_rgb(71, 85, 105)),
+                                            .color(weak_text),
                                     );
                                 }
                                 if let Some(err) = &row.error {
                                     ui.colored_label(
-                                        Color32::from_rgb(220, 38, 38),
+                                        theme_red(dark_mode),
                                         format!("Error: {err}"),
                                     );
                                 }
@@ -1201,13 +1287,13 @@ impl AiExplorerApp {
 
                             let (ship_txt, ship_color) = match row.shipping_cost {
                                 Some(s) if s <= 0.001 => {
-                                    ("Gratis".to_string(), Color32::from_rgb(22, 163, 74))
+                                    ("Gratis".to_string(), theme_green(dark_mode))
                                 }
                                 Some(s) => (
                                     format!("+{s:.2} {}", row.currency),
-                                    Color32::from_rgb(180, 83, 9),
+                                    shipping_warning_color(dark_mode),
                                 ),
-                                None => ("n/d".to_string(), Color32::from_rgb(100, 116, 139)),
+                                None => ("n/d".to_string(), weak_text),
                             };
                             ui.label(RichText::new(ship_txt).color(ship_color));
 
@@ -1218,27 +1304,29 @@ impl AiExplorerApp {
                             );
 
                             let stock_color = if row.in_stock {
-                                Color32::from_rgb(22, 163, 74)
+                                theme_green(dark_mode)
                             } else {
-                                Color32::from_rgb(220, 38, 38)
+                                theme_red(dark_mode)
                             };
                             ui.label(RichText::new(&row.stock_status).color(stock_color));
 
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(format!("⚡ {} ms (sin layout)", row.parse_ms)).small());
                                 ui.label(
-                                    RichText::new(format!(
-                                        "🛡 {} bloqueados/ruido · 🔒 {} botones compra bloqueados",
-                                        row.blocked_or_noise_nodes, row.purchase_buttons_locked
+                                    RichText::new(format_compare_speed_metric(row.parse_ms)).small(),
+                                );
+                                ui.label(
+                                    RichText::new(format_compare_security_metric(
+                                        row.blocked_or_noise_nodes,
+                                        row.purchase_buttons_locked,
                                     ))
                                     .small()
-                                    .color(Color32::from_rgb(71, 85, 105)),
+                                    .color(weak_text),
                                 );
                                 if let Some(verdict) = self.buy_block_probes.get(&row.target) {
                                     ui.label(
                                         RichText::new(verdict)
                                             .small()
-                                            .color(Color32::from_rgb(220, 38, 38)),
+                                            .color(theme_red(dark_mode)),
                                     );
                                 }
                             });
@@ -1274,11 +1362,13 @@ impl AiExplorerApp {
     }
 
     fn render_vault_tab(&mut self, ui: &mut egui::Ui) {
+        let dark_mode = ui.visuals().dark_mode;
+        let weak_text = ui.visuals().weak_text_color();
         ui.heading("Local Vault & Bureaucratic Autofill");
         ui.label(
             RichText::new("100% local. Agent gets TYPE_TEXT only (same-origin); SUBMIT is kernel-revoked.")
                 .small()
-                .color(Color32::from_rgb(71, 85, 105)),
+                .color(weak_text),
         );
         ui.add_space(4.0);
 
@@ -1298,13 +1388,13 @@ impl AiExplorerApp {
                         report.filled_count, report.redacted_count
                     ))
                     .strong()
-                    .color(Color32::from_rgb(22, 163, 74)),
+                    .color(theme_green(dark_mode)),
                 );
                 if let Some(denial) = &report.agent_submit_denial {
                     ui.label(
                         RichText::new(format!("Agent SUBMIT blocked by kernel: {denial:?}"))
                             .small()
-                            .color(Color32::from_rgb(220, 38, 38)),
+                            .color(theme_red(dark_mode)),
                     );
                 }
                 if let Some(form_id) = report.pending_human_form_id {
@@ -1327,14 +1417,13 @@ impl AiExplorerApp {
         ScrollArea::vertical().id_salt("vault_entries").show(ui, |ui| {
             for entry in &mut self.local_vault.entries {
                 ui.horizontal(|ui| {
-                    let tag = if entry.sensitive { "🔒 " } else { "" };
-                    ui.label(format!("{tag}{}:", entry.label));
+                    ui.label(format_vault_entry_label(entry.sensitive, &entry.label));
                 });
                 if entry.sensitive && !self.reveal_vault_secrets {
                     ui.label(
                         RichText::new(LocalVault::masked_value(entry))
                             .monospace()
-                            .color(Color32::from_rgb(100, 116, 139)),
+                            .color(weak_text),
                     );
                 } else {
                     ui.text_edit_singleline(&mut entry.value);
@@ -1569,5 +1658,78 @@ mod tests {
         assert!(!state.focused_input_is_password);
         assert!(!state.focused_input_just_focused);
         assert_eq!(state.input_draft, "draft");
+    }
+
+    fn relative_luminance(c: Color32) -> f32 {
+        fn linear(v: u8) -> f32 {
+            let s = f32::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(c.r()) + 0.7152 * linear(c.g()) + 0.0722 * linear(c.b())
+    }
+
+    #[test]
+    fn dark_mode_sender_and_warning_colors_have_high_contrast() {
+        let dark = egui::Visuals::dark();
+        let bg_lum = relative_luminance(dark.panel_fill);
+
+        for sender in ["Copilot", "You", "LLM Error", "Runtime"] {
+            let color = copilot_sender_color(sender, &dark);
+            let lum = relative_luminance(color);
+            let contrast_ratio = (lum.max(bg_lum) + 0.05) / (lum.min(bg_lum) + 0.05);
+            assert!(
+                contrast_ratio >= 4.5,
+                "sender '{sender}' color {color:?} has low dark-mode contrast ratio {contrast_ratio:.2}"
+            );
+        }
+
+        let ship_warn = shipping_warning_color(true);
+        let warn_lum = relative_luminance(ship_warn);
+        let warn_contrast = (warn_lum.max(bg_lum) + 0.05) / (warn_lum.min(bg_lum) + 0.05);
+        assert!(
+            warn_contrast >= 4.5,
+            "dark-mode shipping warning contrast ratio {warn_contrast:.2} < 4.5"
+        );
+    }
+
+    #[test]
+    fn gui_labels_and_formatters_contain_zero_unsupported_glyphs() {
+        const UNSUPPORTED_GUI_GLYPHS: &[char] = &[
+            '←', '⟳', '▾', '→', '🏆', '⚡', '🛡', '🔒', '⊞', '★', '▶',
+        ];
+        fn contains_unsupported_gui_glyph(s: &str) -> bool {
+            s.chars().any(|c| UNSUPPORTED_GUI_GLYPHS.contains(&c))
+        }
+
+        let labels = [
+            LABEL_BACK_BUTTON.to_string(),
+            LABEL_RELOAD_BUTTON.to_string(),
+            LABEL_DEMOS_MENU.to_string(),
+            LABEL_DEMO_SCENARIO_1.to_string(),
+            LABEL_DEMO_SCENARIO_2.to_string(),
+            LABEL_DEMO_SCENARIO_3.to_string(),
+            LABEL_OPEN_COMPARE_FULL.to_string(),
+            LABEL_BACK_TO_BROWSER.to_string(),
+            LABEL_RUN_COMPARE.to_string(),
+            BADGE_TOP.to_string(),
+            TAG_SENSITIVE_LOCK.to_string(),
+            format_compare_best_offer("TechDirecto.es — 149.00 EUR"),
+            format_compare_sidebar_best("TechDirecto.es — 149.00 EUR"),
+            format_compare_top_title("TechDirecto.es"),
+            format_compare_speed_metric(12),
+            format_compare_security_metric(3, 1),
+            format_vault_entry_label(true, "DNI / NIE"),
+        ];
+
+        for text in labels {
+            assert!(
+                !contains_unsupported_gui_glyph(&text),
+                "unexpected unsupported glyph in GUI text: {text}"
+            );
+        }
     }
 }
